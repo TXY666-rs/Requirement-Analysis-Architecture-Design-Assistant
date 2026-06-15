@@ -16,9 +16,9 @@ def create_app() -> FastAPI:
     """FastAPI 应用工厂"""
 
     app = FastAPI(
-        title="全栈研发助手 API",
+        title="需求分析与架构设计助手 API",
         version=settings.APP_VERSION,
-        description="生产级 Multi-Agent 全栈代码生成平台",
+        description="基于 Multi-Agent 的需求分析与架构设计平台",
         lifespan=lifespan,
     )
 

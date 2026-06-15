@@ -1,7 +1,7 @@
 [project]
-name = "fullstack-ai-assistant"
+name = "requirement-analysis-architecture-design-assistant"
 version = "3.0.0"
-description = "全链路全栈研发助手 v3 - ReAct Agent + RAG + Hybrid Retrieval"
+description = "需求分析与架构设计助手 - ReAct Agent + RAG + Hybrid Retrieval"
 requires-python = ">=3.11"
 dependencies = [
     # === LangGraph ===

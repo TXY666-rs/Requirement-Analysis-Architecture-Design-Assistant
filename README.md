@@ -1,6 +1,6 @@
-# 🚀 FullStack AI Assistant v3
+# 🏗️ Requirement Analysis & Architecture Design Assistant
 
-> **全链路全栈研发助手** — 多 Agent 协作的代码生成平台，将自然语言需求转化为可运行的全栈项目。
+> **需求分析与架构设计助手** — 基于 LangGraph 多 Agent 协作，将自然语言需求转化为结构化需求文档与架构设计方案。
 
 [![Python](https://img.shields.io/badge/Python-3.11+-blue.svg)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-009688.svg)](https://fastapi.tiangolo.com/)
@@ -12,10 +12,10 @@
 
 ## ✨ 核心价值
 
-让开发者从 **"描述需求"** 直接获得 **"可运行的项目代码"**，省去从零搭建的时间。
+让开发者从 **模糊的想法** 到 **清晰的需求文档 + 可落地的架构设计**，填补"想清楚要做什么"这一最关键的阶段。
 
 ```
-输入需求 → ReAct Agent 理解 → 多 Agent 协作生成 → 可运行的全栈项目
+输入想法 → ReAct Agent 需求分析 → 用户确认 → Agent 架构设计 → 结构化文档输出
 ```
 
 ---
@@ -24,7 +24,7 @@
 
 ```
 ┌─────────────────────────────────────────────────────────┐
-│                    用户需求（自然语言）                      │
+│                  用户需求（自然语言描述）                      │
 └──────────────────────────┬──────────────────────────────┘
                            │
                            ▼
@@ -33,30 +33,39 @@
 │                                                          │
 │   ┌──────────┐  ┌──────────┐  ┌──────────┐              │
 │   │ 需求分析  │  │ 架构设计  │  │ 文档生成  │               │
-│   │  Agent   │  │  Agent   │  │  Agent   │  ···          │
+│   │  Agent   │  │  Agent   │  │  Agent   │               │
 │   └──────────┘  └──────────┘  └──────────┘              │
-│                          │                               │
-│              ┌───────────┴───────────┐                   │
-│              │    Hybrid RAG 检索     │                   │
-│              │  (BM25 + Vector + RRF) │                   │
-│              └───────────────────────┘                   │
+│              │                │                          │
+│              └───────┬────────┘                          │
+│              ┌───────┴───────────┐                       │
+│              │  Hybrid RAG 检索   │                       │
+│              │ (BM25 + Vector)    │                       │
+│              └───────────────────┘                       │
 └──────────────────────────┬──────────────────────────────┘
                            │
                            ▼
 ┌─────────────────────────────────────────────────────────┐
-│                  可运行的全栈项目代码                         │
-│     后端 (FastAPI/SpringBoot) + 前端 (Vue3/React)          │
+│              📋 需求规格说明书                              │
+│              🏗️ 架构设计文档                               │
+│              📖 技术文档                                   │
 └─────────────────────────────────────────────────────────┘
 ```
+
+### 工作流程
+
+1. **需求分析** — ReAct Agent 理解用户需求，调用 `analyze_requirements` 工具进行结构化分析
+2. **用户确认** — 关键决策点向用户确认，避免理解偏差
+3. **架构设计** — 基于确认的需求，Agent 调用 `design_architecture` 生成架构方案
+4. **文档输出** — 调用 `generate_docs` 生成需求规格说明书、架构设计文档等
 
 ### 核心组件
 
 | 组件 | 技术栈 | 说明 |
 |------|--------|------|
-| **Agent 引擎** | LangGraph + LangChain | ReAct 模式多 Agent 协作，状态图编排 |
-| **混合检索** | ChromaDB + BM25 + RRF | 向量检索 + 关键词检索融合排序 |
-| **后端服务** | FastAPI + SQLAlchemy + Redis | 异步 REST API，JWT 鉴权 |
-| **前端界面** | Vue 3 + Vite + Element Plus | SPA，SSE 实时进度，DAG 可视化 |
+| **Agent 引擎** | LangGraph + ReAct 模式 | 状态图编排，工具调用，人机交互循环 |
+| **混合检索** | ChromaDB + BM25 + RRF | 向量检索 + 关键词检索融合排序，辅助 Agent 决策 |
+| **后端服务** | FastAPI + SQLAlchemy + Redis | 异步 REST API，JWT 鉴权，SSE 实时事件 |
+| **前端界面** | Vue 3 + Vite + Element Plus | 对话式交互，实时进度，DAG 可视化 |
 | **可观测性** | Prometheus + OpenTelemetry | 指标、追踪、结构化日志 |
 
 ---
@@ -101,8 +110,8 @@
 ### 1. 克隆项目
 
 ```bash
-git clone https://github.com/YOUR_USER/fullstack-ai-assistant.git
-cd fullstack-ai-assistant
+git clone https://github.com/TXY666-rs/Requirement-Analysis-Architecture-Design-Assistant.git
+cd Requirement-Analysis-Architecture-Design-Assistant
 ```
 
 ### 2. 配置环境变量
@@ -169,12 +178,12 @@ docker-compose up -d
 ## 📁 项目结构
 
 ```
-fullstack-ai-assistant/
+.
 ├── src/                        # 后端源码
-│   ├── agents/                 # Agent 定义（架构师、文档生成等）
+│   ├── agents/                 # Agent 定义（需求分析、架构设计、文档生成）
 │   ├── core/                   # 核心模块
-│   │   ├── graph.py            # LangGraph Agent 状态图
-│   │   ├── rag_engine.py       # 混合检索引擎（BM25 + Vector）
+│   │   ├── graph.py            # LangGraph Agent 状态图 (ReAct)
+│   │   ├── rag_engine.py       # 混合检索引擎（BM25 + Vector + RRF）
 │   │   ├── llm_router.py       # LLM 路由分发
 │   │   ├── auth.py             # JWT 鉴权
 │   │   ├── database.py         # 数据库连接
@@ -253,7 +262,7 @@ python -m pytest tests/ -v --cov=src --cov-report=term-missing
 |------|------|------|
 | `GET` | `/health` | 健康检查 |
 | `POST` | `/api/v2/auth/login` | 用户登录 |
-| `POST` | `/api/v2/projects/generate` | 生成项目 |
+| `POST` | `/api/v2/projects/generate` | 启动需求分析 & 架构设计 |
 | `GET` | `/api/v2/projects/{id}` | 获取项目详情 |
 | `GET` | `/api/v2/projects/{id}/stream` | SSE 实时进度流 |
 | `POST` | `/api/v2/knowledge/upload` | 上传知识文档 |
