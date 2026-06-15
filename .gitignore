@@ -1,0 +1,63 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Environment variables — NEVER commit secrets
+.env
+.env.local
+.env.production
+.encryption_key
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Database
+chroma_db/
+*.db
+*.sqlite
+
+# Docker
+docker-compose.override.yml
+
+# Output
+output/
+*.log
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Testing
+.coverage
+htmlcov/
+.pytest_cache/
+
+# Alembic
+alembic/versions/*.pyc
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+
+# Playwright (logs/snapshots may contain sensitive page data)
+.playwright/
+.playwright-cli/
+
+# Claude AI local settings
+.claude/
+
+# Monitoring data (keep config, discard runtime data)
+monitoring/data/

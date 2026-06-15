@@ -1,0 +1,50 @@
+# === 版本控制 ===
+.git
+.gitignore
+
+# === Python ===
+__pycache__
+*.py[cod]
+*.egg-info
+.eggs
+*.egg
+.pytest_cache
+.coverage
+htmlcov
+
+# === 前端构建产物（不需要打入后端镜像）===
+frontend/node_modules
+frontend/dist
+
+# === IDE ===
+.vscode
+.idea
+*.swp
+*.swo
+
+# === 数据和输出 ===
+output
+chroma_db
+data
+
+# === 文档 ===
+*.md
+
+# === 环境变量（安全：不要把密钥打入镜像）===
+.env
+.env.*
+!.env.example
+
+# === Docker 自身 ===
+docker-compose*.yml
+Dockerfile
+.dockerignore
+
+# === 监控 ===
+monitoring
+
+# === 沙箱（单独构建）===
+sandbox
+
+# === 测试 ===
+tests
