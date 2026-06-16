@@ -25,6 +25,8 @@ interface SessionState {
   completionMessage: string
   /** SSE 连接（不参与序列化，仅内存） */
   eventSource: EventSource | null
+  /** Agent 开始思考的 unix ms（用于前端计时） */
+  agentStartedAt: number
 }
 
 function createSession(projectId: string, projectName = ''): SessionState {
@@ -39,6 +41,7 @@ function createSession(projectId: string, projectName = ''): SessionState {
     completionStatus: 'idle',
     completionMessage: '',
     eventSource: null,
+    agentStartedAt: 0,
   }
 }
 
@@ -74,6 +77,7 @@ export const useProjectStore = defineStore('project', () => {
   const completionStatus = computed(() => activeSession.value.completionStatus)
   const completionMessage = computed(() => activeSession.value.completionMessage)
   const projectName = computed(() => activeSession.value.projectName)
+  const agentStartedAt = computed(() => activeSession.value.agentStartedAt)
 
   /** 所有会话列表（用于侧边栏展示） */
   const sessionList = computed(() => Object.values(sessions.value))
@@ -88,6 +92,25 @@ export const useProjectStore = defineStore('project', () => {
       sessions.value[projectId].projectName = projectName
     }
     currentProjectId.value = projectId
+  }
+
+  /** 用临时 ID 开启会话（让 UI 立即响应），稍后用真 ID 接管 */
+  function openSessionTemp(projectName = '') {
+    const tempId = `temp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+    sessions.value[tempId] = createSession(tempId, projectName)
+    currentProjectId.value = tempId
+    return tempId
+  }
+
+  /** 把 temp session 重命名到真 project_id（保留所有状态） */
+  function renameSession(oldId: string, newId: string) {
+    if (oldId === newId) return
+    const s = sessions.value[oldId]
+    if (!s) return
+    s.projectId = newId
+    sessions.value[newId] = s
+    delete sessions.value[oldId]
+    currentProjectId.value = newId
   }
 
   /** 新建空白会话（临时 ID，提交后替换） */
@@ -158,9 +181,14 @@ export const useProjectStore = defineStore('project', () => {
     s.events.push(event)
     const detail = event.detail || {}
 
-    // Agent thinking
+    // Agent thinking — 记录开始时间戳，供前端计算 elapsed
     if (event.event_type === 'agent_thinking') {
       s.streamingThinking = ''
+      s.agentStartedAt = Date.now()
+      // ★ 安全网：收到 thinking 事件说明后端确实在跑，强制进入 generating 状态
+      // （修复 ask_user 回答后前端卡住：提交时可能状态不同步）
+      s.isGenerating = true
+      s.isWaitingUser = false
     }
     if (event.event_type === 'agent_thinking_chunk' && detail.delta) {
       s.streamingThinking += detail.delta
@@ -171,6 +199,7 @@ export const useProjectStore = defineStore('project', () => {
       const thinkingText = s.streamingThinking || detail.thinking || ''
       s.streamingThinking = ''
       s.isWaitingUser = detail.status === 'waiting_user'
+      s.agentStartedAt = 0
       s.chatHistory.push({
         role: 'ai',
         content: detail.message || '',
@@ -205,16 +234,34 @@ export const useProjectStore = defineStore('project', () => {
       s.isGenerating = false
       s.completionStatus = 'success'
       s.completionMessage = detail.summary || '任务完成'
+      s.agentStartedAt = 0
     }
     if (event.event_type === 'error') {
       s.isGenerating = false
       s.completionStatus = 'error'
       s.completionMessage = detail.error || '发生错误'
+      s.agentStartedAt = 0
+      // ★ 把错误信息直接 push 一条 system 消息，避免 chat 区完全空白看不到任何反馈
+      const errMsg = detail.error || '未知错误'
+      const errPhase = detail.phase || ''
+      const errTb = detail.traceback || ''
+      const errLog = detail.log_path || ''
+      // 取 traceback 最后 6 行关键堆栈（system 消息走纯文本，太多会刷屏）
+      const tbLines = errTb
+        ? errTb.split('\n').filter(l => l.trim()).slice(-12).join('\n')
+        : ''
+      const logHint = errLog ? `\n\n📄 完整 traceback: ${errLog}` : ''
+      s.chatHistory.push({
+        role: 'system',
+        content: `❌ 出错${errPhase ? `（${errPhase}）` : ''}: ${errMsg}${tbLines ? '\n\n' + tbLines : ''}${logHint}`,
+        timestamp: new Date().toISOString(),
+      })
     }
     if (event.event_type === 'interrupted') {
       s.isGenerating = false
       s.completionStatus = 'error'
       s.completionMessage = detail.message || '已中断'
+      s.agentStartedAt = 0
       s.chatHistory.push({
         role: 'system',
         content: detail.message || '执行已中断',
@@ -230,12 +277,8 @@ export const useProjectStore = defineStore('project', () => {
     if (event.event_type === 'user_input_required') {
       s.streamingThinking = ''
       s.isWaitingUser = true
-      const question = detail.question || detail.message || '等待您的输入...'
-      s.chatHistory.push({
-        role: 'ai',
-        content: question,
-        timestamp: new Date().toISOString(),
-      })
+      s.agentStartedAt = 0
+      // agent_message 已通过 display_content 包含问题文本，此处不再 push 消息避免重复
     }
   }
 
@@ -280,8 +323,11 @@ export const useProjectStore = defineStore('project', () => {
     completionMessage,
     projectName,
     sessionList,
+    agentStartedAt,
     // session management
     openSession,
+    openSessionTemp,
+    renameSession,
     openNewSession,
     removeSession,
     loadHistory,

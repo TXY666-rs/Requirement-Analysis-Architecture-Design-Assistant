@@ -139,10 +139,38 @@ async def stream_progress(
                 pass
 
         try:
-            async for evt in event_bus.subscribe(project_id):
-                yield f"data: {json.dumps(evt, ensure_ascii=False, default=str)}\n\n"
+            # ★ 修复 SSE 中断：每 15 秒发一个心跳包（event: ping / data: :heartbeat）
+            # 防止 LLM 流式输出（可能 30s+ 没事件）时被 nginx/CDN/浏览器代理掐断
+            # 同时为单次 EventSource 加上长超时保护（最多 10 分钟主动断开让前端重连拿最新状态）
+            import asyncio
+            HEARTBEAT_INTERVAL = 15  # 秒
+            MAX_STREAM_DURATION = 600  # 10 分钟
+            loop_start = asyncio.get_event_loop().time()
+            event_iter = event_bus.subscribe(project_id).__aiter__()
+            while True:
+                # 主动超时（防止僵尸连接）
+                elapsed = asyncio.get_event_loop().time() - loop_start
+                if elapsed > MAX_STREAM_DURATION:
+                    yield "data: {\"event_type\": \"stream_timeout\", \"detail\": {\"message\": \"SSE 长连接超时，前端请重连\"}}\n\n"
+                    break
+
+                # 尝试在 15s 内拿到一个事件
+                try:
+                    evt = await asyncio.wait_for(event_iter.__anext__(), timeout=HEARTBEAT_INTERVAL)
+                    yield f"data: {json.dumps(evt, ensure_ascii=False, default=str)}\n\n"
+                except StopAsyncIteration:
+                    # ★ async generator 正常结束 — event_bus.subscribe 收到 completed/error 后 break
+                    # 这是正常的流关闭信号（不是异常），SSE 流应该正常结束
+                    break
+                except asyncio.TimeoutError:
+                    # 15s 静默，发一个 SSE 注释行（不是 data 事件，不触发前端 handler）保持连接
+                    yield ": heartbeat\n\n"
         except Exception as e:
-            yield f"data: {json.dumps({'event_type': 'error', 'detail': {'error': str(e)}})}\n\n"
+            # ★ 修复：把 traceback 一起 push 给前端，避免"未知错误"啥也看不到
+            import traceback as _tb
+            tb_str = _tb.format_exc()
+            print(f"[SSE 路由异常] project_id={project_id} type={type(e).__name__} err={e!r}\n{tb_str}", flush=True)
+            yield f"data: {json.dumps({'event_type': 'error', 'detail': {'error': f'{type(e).__name__}: {e}', 'exception_type': type(e).__name__, 'traceback': tb_str[-2000:]}}, ensure_ascii=False)}\n\n"
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 
@@ -437,9 +465,7 @@ async def get_project(
             if state and state.values:
                 doc_data = {
                     "chat_history": state.values.get("chat_history", []),
-                    "requirements_spec": state.values.get("requirements_spec"),
-                    "architecture_doc": state.values.get("architecture_doc"),
-                    "documentation": state.values.get("documentation"),
+                    "artifacts": state.values.get("artifacts", {}),
                 }
         except Exception:
             pass
@@ -447,10 +473,8 @@ async def get_project(
         # Fallback: 从 project.json 读取（LangGraph state 已不在内存时）
         if not doc_data.get("chat_history"):
             doc_data["chat_history"] = meta.get("chat_history", [])
-        if not doc_data.get("requirements_spec"):
-            doc_data["requirements_spec"] = meta.get("requirements_spec")
-        if not doc_data.get("architecture_doc"):
-            doc_data["architecture_doc"] = meta.get("architecture_doc")
+        if not doc_data.get("artifacts"):
+            doc_data["artifacts"] = meta.get("artifacts", {})
 
         return {
             "project_id": project_id,
@@ -471,9 +495,7 @@ async def get_project(
                 "phase": state.values.get("current_phase", ""),
                 "project_name": state.values.get("project_name", ""),
                 "chat_history": state.values.get("chat_history", []),
-                "requirements_spec": state.values.get("requirements_spec"),
-                "architecture_doc": state.values.get("architecture_doc"),
-                "documentation": state.values.get("documentation"),
+                "artifacts": state.values.get("artifacts", {}),
             }
     except Exception:
         pass

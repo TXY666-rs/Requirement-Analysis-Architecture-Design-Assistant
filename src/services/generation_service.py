@@ -29,7 +29,14 @@ class GenerationService:
         )
 
     async def send_message(self, project_id: str, message: str, user_id: int = 0):
-        """发送用户消息，恢复对话（兼容 state 丢失的情况）"""
+        """发送用户消息，恢复对话（兼容 state 丢失的情况）
+
+        ★ 修复：检测 ask_user 后的阶段，决定是否追加 confirmed_phases
+        - 如果 artifacts 还没有 requirements（澄清阶段），用户答后**不**追加
+          confirmed_phases（让 LLM 知道还在澄清阶段，要继续推进到需求分析）
+        - 如果 artifacts 已有 requirements/architecture（确认阶段），用户答后追加
+          confirmed_phases（让 LLM 知道可以推进到下一步）
+        """
         from src.core.graph import graph
 
         config = {"configurable": {"thread_id": project_id}}
@@ -42,12 +49,26 @@ class GenerationService:
             chat_history = list(current_state.values.get("chat_history", []))
             chat_history.append({"role": "user", "content": message})
 
-            await graph.aupdate_state(config, {
+            update_payload = {
                 "chat_history": chat_history,
                 "human_feedback": message,
                 "current_phase": "user_message",
                 "isGenerating": True,
-            })
+            }
+
+            # 检测阶段：artifacts 已有 requirements 说明是「确认需求」阶段
+            # → 追加到 confirmed_phases，让 LLM 知道需求已确认
+            artifacts = current_state.values.get("artifacts", {}) or {}
+            if artifacts.get("requirements") and "requirements" not in (current_state.values.get("confirmed_phases") or []):
+                confirmed = list(current_state.values.get("confirmed_phases", []) or [])
+                confirmed.append("requirements")
+                update_payload["confirmed_phases"] = confirmed
+            if artifacts.get("architecture") and "architecture" not in (current_state.values.get("confirmed_phases") or []):
+                confirmed = list(current_state.values.get("confirmed_phases", []) or [])
+                confirmed.append("architecture")
+                update_payload["confirmed_phases"] = confirmed
+
+            await graph.aupdate_state(config, update_payload)
             asyncio.create_task(self._resume_graph_background(project_id, config))
         else:
             # state 不在内存（服务重启 / 任务已结束）— 从磁盘加载历史重建 state
@@ -181,13 +202,36 @@ class GenerationService:
             await self._finalize_project(project_id, final_state)
         except Exception as e:
             import traceback
+            from pathlib import Path
+            from src.config import settings
             tb = traceback.format_exc()
-            logger.error("图执行异常", project_id=project_id, error=str(e), traceback=tb)
+            err_str = str(e) if e else f"{type(e).__name__}: <no str>"
+            logger.error("图执行异常", project_id=project_id, error=err_str, traceback=tb)
+
+            # ★ 把完整 traceback 落盘到 output/{pid}/error.log，下次失败直接 cat 就能看
+            try:
+                err_dir = Path(settings.OUTPUT_DIR) / project_id
+                err_dir.mkdir(parents=True, exist_ok=True)
+                (err_dir / "error.log").write_text(
+                    f"Time: {__import__('datetime').datetime.now(__import__('datetime').timezone.utc).isoformat()}\n"
+                    f"Error: {err_str}\n"
+                    f"ExceptionType: {type(e).__name__}\n\n"
+                    f"{tb}",
+                    encoding="utf-8",
+                )
+            except Exception as log_e:
+                logger.warning("写入 error.log 失败", project_id=project_id, error=str(log_e))
+
             await event_bus.emit(project_id, {
                 "event_type": "error",
                 "node": "",
                 "phase": "error",
-                "detail": {"error": str(e), "traceback": tb[-2000:]},
+                "detail": {
+                    "error": err_str,
+                    "exception_type": type(e).__name__,
+                    "traceback": tb[-2000:],
+                    "log_path": f"output/{project_id}/error.log",
+                },
             })
             if log_buffer:
                 await self._flush_logs(project_id, log_buffer)

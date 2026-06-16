@@ -1,31 +1,13 @@
-"""强类型 State — LangGraph 共享工作内存（对话式架构）"""
+"""强类型 State — LangGraph 共享工作内存（对话式架构）
+
+v3 重构：从「结构化流水线」改为「对话式 ReAct Agent」。
+- 删除 RequirementsSpec / ArchitectureDoc 强类型模型（不再强制 JSON）
+- 用统一的 artifacts 字典存放阶段性产出（需求/架构/最终Prompt，均为 Markdown）
+- confirmed_phases 记录用户已确认的阶段，用于混合式中断逻辑
+"""
 from __future__ import annotations
 from typing import Optional
 from pydantic import BaseModel, Field
-
-
-class RequirementsSpec(BaseModel):
-    """需求规格说明书"""
-    project_name: str = ""
-    features: list[dict] = Field(default_factory=list)
-    user_stories: list[dict] = Field(default_factory=list)
-    data_models: list[dict] = Field(default_factory=list)
-    business_rules: list[str] = Field(default_factory=list)
-    non_functional: list[str] = Field(default_factory=list)
-    estimated_complexity: str = "medium"
-    clarification_questions: list[str] = Field(default_factory=list)
-    raw_analysis: str = ""
-
-
-class ArchitectureDoc(BaseModel):
-    """架构方案文档"""
-    tech_stack: dict = Field(default_factory=dict)
-    architecture_pattern: str = ""
-    directory_structure: str = ""
-    api_design: list[dict] = Field(default_factory=list)
-    key_decisions: list[str] = Field(default_factory=list)
-    dependencies: list[str] = Field(default_factory=list)
-    raw_design: str = ""
 
 
 class AgentState(BaseModel):
@@ -42,14 +24,15 @@ class AgentState(BaseModel):
     messages: list[dict] = Field(default_factory=list)
     chat_history: list[dict] = Field(default_factory=list)
 
-    # 需求分析产出
-    requirements_spec: Optional[RequirementsSpec] = None
+    # === 阶段性产出（v3 核心变化）===
+    # artifacts: type -> Markdown 文本
+    #   - "requirements":  需求分析结论
+    #   - "architecture":  架构设计方案
+    #   - "final_prompt":  最终生成的项目 Prompt（交付物）
+    artifacts: dict = Field(default_factory=dict)
 
-    # 架构设计产出
-    architecture_doc: Optional[ArchitectureDoc] = None
-
-    # 文档产出
-    documentation: Optional[str] = None
+    # 已确认的阶段（用户明确 OK 后加入，用于混合式中断避免重复提问）
+    confirmed_phases: list[str] = Field(default_factory=list)
 
     # 控制流
     current_phase: str = "pending"

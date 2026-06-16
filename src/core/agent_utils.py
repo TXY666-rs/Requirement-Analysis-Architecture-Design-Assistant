@@ -1,4 +1,13 @@
-"""Agent 工具 — 错误处理装饰器 + OpenTelemetry span 包装 + EventBus 事件发射 + Trace 收集"""
+"""Agent 装饰器 — trace 收集 + OpenTelemetry + EventBus + 错误兜底（v3 简化版）
+
+v3 重构说明：
+- 旧的 @agent_node 装饰器绑定了按 requirements/architect/docs_writer 三种类型硬编码的
+  摘要提取 / 持久化逻辑（_extract_output_summary / _extract_persistable_content 等），
+  这些在对话式 Agent 架构下已不再适用（产出统一为 state.artifacts，无强类型模型）。
+- 保留：trace 收集、OpenTelemetry span、错误兜底、EventBus 事件发射。
+- 持久化逻辑改为通用：把 state.artifacts 快照存入 agent_outputs 表。
+- 当前 graph.py 的节点未使用此装饰器，但保留供未来子能力（如独立的检索/校验子任务）复用。
+"""
 from __future__ import annotations
 import asyncio
 import functools
@@ -6,7 +15,7 @@ import json
 import traceback
 import time
 from datetime import datetime, timezone
-from typing import Callable, Any
+from typing import Callable
 
 import structlog
 from opentelemetry import trace
@@ -16,10 +25,7 @@ tracer = trace.get_tracer("fullstack-ai-agents")
 
 # Agent 显示名映射
 AGENT_DISPLAY_NAMES = {
-    "agent": "AI 助手",
-    "architect": "架构设计",
-    "requirements_agent": "需求分析",
-    "docs_writer": "文档编写",
+    "agent": "AI 架构师",
     "tool_executor": "工具执行",
     "human_input": "用户输入",
     "finalize": "完成",
@@ -44,31 +50,6 @@ def _emit_event(state, event_type: str, detail: dict, agent_name: str = ""):
         pass  # EventBus 不可用时静默忽略
 
 
-def _extract_output_summary(agent_name: str, result: dict) -> dict:
-    """根据 Agent 类型提取输出摘要"""
-    if agent_name == "requirements_agent":
-        spec = result.get("requirements_spec") or {}
-        if isinstance(spec, dict):
-            return {
-                "features": len(spec.get("features", [])),
-                "user_stories": len(spec.get("user_stories", [])),
-                "complexity": spec.get("estimated_complexity", ""),
-            }
-        return {}
-    elif agent_name == "architect":
-        arch = result.get("architecture_doc") or {}
-        if isinstance(arch, dict):
-            return {
-                "tech_stack": arch.get("tech_stack", {}),
-                "pattern": arch.get("architecture_pattern", ""),
-                "key_decisions": arch.get("key_decisions", [])[:3],
-            }
-        return {}
-    elif agent_name == "docs_writer":
-        return {"doc_length": len(result.get("documentation", ""))}
-    return {}
-
-
 def _build_trace_record(name: str, status: str, elapsed_ms: float, result: dict = None, error: str = None) -> dict:
     """构建 trace 记录"""
     record = {
@@ -79,8 +60,10 @@ def _build_trace_record(name: str, status: str, elapsed_ms: float, result: dict 
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
     if result:
-        record["output_summary"] = _extract_output_summary(name, result)
-        # 尝试提取 model_used 和 tokens
+        # v3：通用产出摘要 —— 报告 artifacts 的 key 列表
+        artifacts = result.get("artifacts") if isinstance(result, dict) else None
+        if isinstance(artifacts, dict) and artifacts:
+            record["output_summary"] = {"artifacts": list(artifacts.keys())}
         if "model_used" in result:
             record["model_used"] = result["model_used"]
         if "tokens_used" in result:
@@ -103,62 +86,23 @@ def _append_trace(state, trace_record: dict):
         pass
 
 
-# ====== Agent 产出持久化 ======
-
-def _get_output_type(name: str) -> str:
-    mapping = {
-        "requirements_agent": "requirements",
-        "architect": "architecture",
-        "docs_writer": "documentation",
-        "agent": "chat",
-    }
-    return mapping.get(name, "generic")
-
-
-def _extract_persistable_content(name: str, result: dict) -> dict:
-    """根据 Agent 类型提取可持久化的内容"""
-    if name == "requirements_agent":
-        spec = result.get("requirements_spec", {})
-        if hasattr(spec, "model_dump"):
-            spec = spec.model_dump()
-        return {"requirements": spec if isinstance(spec, dict) else {}}
-    elif name == "architect":
-        arch = result.get("architecture_doc", {})
-        if hasattr(arch, "model_dump"):
-            arch = arch.model_dump()
-        return {"architecture": arch if isinstance(arch, dict) else {}}
-    elif name == "docs_writer":
-        return {"documentation": result.get("documentation", "")}
-    return {}
-
-
-def _extract_summary_text(name: str, result: dict) -> str:
-    """提取人类可读的摘要文本"""
-    summary = _extract_output_summary(name, result)
-    if not summary:
-        return ""
-    parts = []
-    for k, v in summary.items():
-        parts.append(f"{k}: {v}")
-    return " | ".join(parts)[:500]
-
-
 async def _persist_agent_output(project_id: str, name: str, result: dict, elapsed_ms: float):
-    """将 Agent 核心产出异步持久化到 agent_outputs 表"""
+    """将 Agent 产出（artifacts 快照）异步持久化到 agent_outputs 表"""
     try:
         from src.core.database import AsyncSessionLocal
         from src.models.agent_output import AgentOutput
 
-        content = _extract_persistable_content(name, result)
-        summary = _extract_summary_text(name, result)
+        artifacts = result.get("artifacts", {}) if isinstance(result, dict) else {}
+        content = {"artifacts": {k: (v[:2000] if isinstance(v, str) else v) for k, v in (artifacts or {}).items()}}
+        summary = "artifacts: " + ", ".join((artifacts or {}).keys()) if artifacts else ""
 
         async with AsyncSessionLocal() as session:
             record = AgentOutput(
                 project_id=project_id,
                 node=name,
-                output_type=_get_output_type(name),
+                output_type="generic",
                 content=json.dumps(content, ensure_ascii=False, default=str),
-                summary=summary,
+                summary=summary[:500],
                 status="success",
                 duration_ms=round(elapsed_ms, 1),
                 model_used=result.get("model_used", ""),
@@ -212,29 +156,31 @@ def agent_node(name: str, max_retries: int = 1, display_name: str = ""):
                         logger.info(f"{name} 完成", duration_ms=round(elapsed, 1))
 
                         # 构建 enriched detail
-                        output_summary = _extract_output_summary(name, result)
                         detail = {
                             "status": "success",
                             "duration_ms": round(elapsed, 1),
-                            "result_phase": result.get("current_phase", ""),
+                            "result_phase": result.get("current_phase", "") if isinstance(result, dict) else "",
                             "display_name": _display,
-                            "output_summary": output_summary,
                         }
-                        # 提取 model_used 如果存在
-                        if "model_used" in result:
-                            detail["model_used"] = result["model_used"]
+                        if isinstance(result, dict):
+                            artifacts = result.get("artifacts") or {}
+                            if artifacts:
+                                detail["output_summary"] = {"artifacts": list(artifacts.keys())}
+                            if "model_used" in result:
+                                detail["model_used"] = result["model_used"]
 
                         _emit_event(state, "node_complete", detail, agent_name=name)
 
                         # 追加 trace 记录（同时写入返回值，确保 LangGraph 合并到 checkpoint）
                         trace_record = _build_trace_record(name, "success", elapsed, result=result)
                         _append_trace(state, trace_record)
-                        result["agent_trace"] = list(getattr(state, "agent_trace", None) or
-                                                      (state.get("agent_trace", []) if isinstance(state, dict) else []))
+                        if isinstance(result, dict):
+                            result["agent_trace"] = list(getattr(state, "agent_trace", None) or
+                                                          (state.get("agent_trace", []) if isinstance(state, dict) else []))
 
                         # 异步持久化中间产出到 agent_outputs 表（不阻塞主流程）
                         try:
-                            asyncio.create_task(_persist_agent_output(project_id, name, result, elapsed))
+                            asyncio.create_task(_persist_agent_output(project_id, name, result or {}, elapsed))
                         except Exception:
                             pass
 
@@ -257,7 +203,7 @@ def agent_node(name: str, max_retries: int = 1, display_name: str = ""):
                             logger.info(f"{name} 重试中", attempt=attempt + 2)
                             continue
 
-                        # 发射 node_error 事件（前端 SSE 依赖此事件更新 DAG 状态）
+                        # 发射 node_error 事件
                         _emit_event(state, "node_error", {
                             "status": "error",
                             "duration_ms": round(elapsed, 1),
@@ -265,8 +211,6 @@ def agent_node(name: str, max_retries: int = 1, display_name: str = ""):
                             "display_name": _display,
                         }, agent_name=name)
 
-                        # 最终失败：返回降级结果
-                        # 注意：_fallback_result 内部已追加 trace 记录，此处不再重复追加
                         return _fallback_result(name, state, e)
 
         return wrapper
@@ -275,8 +219,6 @@ def agent_node(name: str, max_retries: int = 1, display_name: str = ""):
 
 def _fallback_result(name: str, state, error: Exception) -> dict:
     """Agent 最终失败时的降级结果"""
-    from datetime import datetime, timezone
-
     error_msg = f"{name} 执行失败: {str(error)}"
     current_errors = list(getattr(state, "errors", []) or [])
     current_errors.append(error_msg)

@@ -15,8 +15,17 @@
 让开发者从 **模糊的想法** 到 **清晰的需求文档 + 可落地的架构设计**，填补"想清楚要做什么"这一最关键的阶段。
 
 ```
-输入想法 → ReAct Agent 需求分析 → 用户确认 → Agent 架构设计 → 结构化文档输出
+输入想法 → 对话式 ReAct Agent 需求分析 → 用户确认 → Agent 架构设计 → 生成可执行 Prompt
 ```
+
+### 🎯 设计亮点（v3 重构）
+
+- **对话式架构**：认知过程（需求分析/架构设计）不再是工具黑盒，而是 Agent 在对话流里的自然 Markdown 输出
+- **单一 ReAct Agent**：替代旧版三个独立 Agent（需求/架构/文档），用统一的工具集完成全流程
+- **混合式中断**：Agent 在需求确认/架构拍板前必须 `ask_user`，避免理解偏差
+- **内联问答面板**：前端自动解析问题选项，用户一键选择或自定义输入
+- **artifacts 上下文注入**：已固化的产出注入 system 提示，根治重复分析问题
+- **最终 Prompt 输出**：生成可直接喂给 Codex / Claude Code 的单一项目 Prompt
 
 ---
 
@@ -29,44 +38,50 @@
                            │
                            ▼
 ┌─────────────────────────────────────────────────────────┐
-│              LangGraph Multi-Agent 协作引擎                │
+│              LangGraph ReAct Agent 对话引擎                │
 │                                                          │
-│   ┌──────────┐  ┌──────────┐  ┌──────────┐              │
-│   │ 需求分析  │  │ 架构设计  │  │ 文档生成  │               │
-│   │  Agent   │  │  Agent   │  │  Agent   │               │
-│   └──────────┘  └──────────┘  └──────────┘              │
-│              │                │                          │
-│              └───────┬────────┘                          │
-│              ┌───────┴───────────┐                       │
-│              │  Hybrid RAG 检索   │                       │
-│              │ (BM25 + Vector)    │                       │
-│              └───────────────────┘                       │
+│   ┌──────────────────────────────────────────────┐      │
+│   │         统一 ReAct Agent（对话式架构师）          │      │
+│   │                                                │      │
+│   │  工具集：                                       │      │
+│   │  • save_artifact  — 固化阶段性产出               │      │
+│   │  • search_knowledge — 检索知识库                │      │
+│   │  • ask_user       — 向用户提问/确认             │      │
+│   │  • finalize_prompt — 生成最终项目 Prompt         │      │
+│   └──────────────────────────────────────────────┘      │
+│              │                                           │
+│              └───────────┬───────────────────────┘       │
+│              ┌───────────┴───────────────────┐           │
+│              │  Hybrid RAG 检索               │           │
+│              │ (BM25 + Vector + RRF)          │           │
+│              └───────────────────────────────┘           │
 └──────────────────────────┬──────────────────────────────┘
                            │
                            ▼
 ┌─────────────────────────────────────────────────────────┐
-│              📋 需求规格说明书                              │
-│              🏗️ 架构设计文档                               │
-│              📖 技术文档                                   │
+│              📋 需求分析 (Markdown)                        │
+│              🏗️ 架构设计 (Markdown)                        │
+│              📝 最终项目 Prompt (可直接喂给 Codex)           │
 └─────────────────────────────────────────────────────────┘
 ```
 
 ### 工作流程
 
-1. **需求分析** — ReAct Agent 理解用户需求，调用 `analyze_requirements` 工具进行结构化分析
-2. **用户确认** — 关键决策点向用户确认，避免理解偏差
-3. **架构设计** — 基于确认的需求，Agent 调用 `design_architecture` 生成架构方案
-4. **文档输出** — 调用 `generate_docs` 生成需求规格说明书、架构设计文档等
+1. **理解需求** — Agent 复述需求，识别核心功能、用户角色、关键场景
+2. **澄清确认** — 调用 `ask_user` 工具一次性询问模糊信息（仅限一轮）
+3. **需求分析** — 在对话中流式输出完整需求分析，调用 `save_artifact` 固化
+4. **架构设计** — 基于确认的需求，流式输出架构方案并固化
+5. **生成 Prompt** — 调用 `finalize_prompt` 整合需求与架构，生成可喂给 Codex/Claude Code 的单一项目 Prompt
 
 ### 核心组件
 
 | 组件 | 技术栈 | 说明 |
 |------|--------|------|
-| **Agent 引擎** | LangGraph + ReAct 模式 | 状态图编排，工具调用，人机交互循环 |
+| **Agent 引擎** | LangGraph + ReAct 模式 | 对话式架构师，工具调用，人机交互循环 |
+| **工具集** | save_artifact / ask_user / finalize_prompt | 固化产出、用户确认、生成最终 Prompt |
 | **混合检索** | ChromaDB + BM25 + RRF | 向量检索 + 关键词检索融合排序，辅助 Agent 决策 |
 | **后端服务** | FastAPI + SQLAlchemy + Redis | 异步 REST API，JWT 鉴权，SSE 实时事件 |
-| **前端界面** | Vue 3 + Vite + Element Plus | 对话式交互，实时进度，DAG 可视化 |
-| **可观测性** | Prometheus + OpenTelemetry | 指标、追踪、结构化日志 |
+| **前端界面** | Vue 3 + Vite + Element Plus | 对话式交互，内联问答面板，实时进度 |
 
 ---
 
@@ -180,13 +195,14 @@ docker-compose up -d
 ```
 .
 ├── src/                        # 后端源码
-│   ├── agents/                 # Agent 定义（需求分析、架构设计、文档生成）
+│   ├── agents/                 # Agent 工具集（save_artifact / ask_user / finalize_prompt）
 │   ├── core/                   # 核心模块
-│   │   ├── graph.py            # LangGraph Agent 状态图 (ReAct)
+│   │   ├── graph.py            # LangGraph ReAct Agent 对话引擎
 │   │   ├── rag_engine.py       # 混合检索引擎（BM25 + Vector + RRF）
 │   │   ├── llm_router.py       # LLM 路由分发
 │   │   ├── auth.py             # JWT 鉴权
 │   │   ├── database.py         # 数据库连接
+│   │   ├── state.py            # Agent 共享状态（artifacts 字典）
 │   │   └── ...
 │   ├── models/                 # SQLAlchemy 数据模型
 │   ├── repositories/           # 数据访问层
@@ -198,7 +214,7 @@ docker-compose up -d
 ├── frontend/                   # 前端源码
 │   ├── src/
 │   │   ├── api/                # API 调用封装
-│   │   ├── components/         # 通用组件
+│   │   ├── components/         # 通用组件（含 AskUserPanel 内联问答）
 │   │   ├── composables/        # 组合式函数
 │   │   ├── router/             # 路由配置
 │   │   ├── stores/             # Pinia 状态管理
@@ -265,6 +281,7 @@ python -m pytest tests/ -v --cov=src --cov-report=term-missing
 | `POST` | `/api/v2/projects/generate` | 启动需求分析 & 架构设计 |
 | `GET` | `/api/v2/projects/{id}` | 获取项目详情 |
 | `GET` | `/api/v2/projects/{id}/stream` | SSE 实时进度流 |
+| `POST` | `/api/v2/projects/{id}/message` | 发送用户消息（ask_user 回复） |
 | `POST` | `/api/v2/knowledge/upload` | 上传知识文档 |
 | `POST` | `/api/v2/models` | 配置模型 |
 

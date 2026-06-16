@@ -77,9 +77,9 @@
           </div>
 
           <div v-else-if="msg.role === 'system'" class="message system-message">
-            <div class="system-bubble">
+            <div class="system-bubble" :class="{ 'system-bubble-error': msg.content.startsWith('❌') }">
               <el-icon><InfoFilled /></el-icon>
-              <span>{{ msg.content }}</span>
+              <span class="system-bubble-text">{{ msg.content }}</span>
             </div>
           </div>
         </div>
@@ -92,6 +92,7 @@
             </div>
             <div class="message-content ai-bubble thinking-bubble">
               <div class="streaming-text">{{ streamingText }}<span class="cursor-blink">▋</span></div>
+              <div v-if="elapsedSeconds >= 3" class="thinking-elapsed">{{ elapsedSeconds }}s</div>
             </div>
           </div>
         </div>
@@ -106,6 +107,7 @@
               <div class="thinking-header">
                 <div class="thinking-dots"><span></span><span></span><span></span></div>
                 <span class="thinking-label">正在思考...</span>
+                <span v-if="elapsedSeconds > 0" class="thinking-elapsed">{{ elapsedSeconds }}s</span>
               </div>
             </div>
           </div>
@@ -121,7 +123,24 @@
               <div class="tool-executing">
                 <div class="tool-spinner"></div>
                 <span>正在执行: <strong>{{ currentToolCall }}</strong></span>
+                <span v-if="elapsedSeconds > 0" class="thinking-elapsed">{{ elapsedSeconds }}s</span>
               </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Ask User Inline Panel -->
+        <div v-if="askUserQuestion" class="message-wrapper message-ai">
+          <div class="message ai-message">
+            <div class="message-avatar ai-avatar">
+              <el-icon :size="18"><ChatDotRound /></el-icon>
+            </div>
+            <div class="message-content ai-bubble">
+              <AskUserPanel
+                :question-text="askUserQuestion"
+                :disabled="isAskSubmitting"
+                @submit="handleAskUserSubmit"
+              />
             </div>
           </div>
         </div>
@@ -205,6 +224,7 @@
 import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { ChatDotRound } from '@element-plus/icons-vue'
 import { useProjectStore } from '@/stores/project'
 import { useAuthStore } from '@/stores/auth'
 import { useSSE } from '@/composables/useSSE'
@@ -213,6 +233,7 @@ import {
   saveChatHistory, interruptProject, getChatHistory, uploadDocument,
 } from '@/api/project'
 import MarkdownRenderer from '@/components/common/MarkdownRenderer.vue'
+import AskUserPanel from '@/components/common/AskUserPanel.vue'
 
 const router = useRouter()
 const route = useRoute()
@@ -229,6 +250,53 @@ const rightPanel = ref<'tools' | ''>('')
 const expandedThinking = ref(new Set<number>())
 const loadingHistory = ref(false)
 
+// === 思考/工具计时器 ===
+// 当 agentStartedAt > 0 时，每秒 tick 计算 elapsed
+const now = ref(Date.now())
+let tickInterval: number | null = null
+const elapsedSeconds = computed(() => {
+  const start = projectStore.agentStartedAt
+  if (!start) return 0
+  return Math.floor((now.value - start) / 1000)
+})
+watch(() => projectStore.agentStartedAt, (newStart) => {
+  if (newStart > 0 && !tickInterval) {
+    now.value = Date.now()
+    tickInterval = window.setInterval(() => { now.value = Date.now() }, 1000)
+  } else if (newStart === 0 && tickInterval) {
+    clearInterval(tickInterval)
+    tickInterval = null
+  }
+})
+onUnmounted(() => {
+  if (tickInterval) clearInterval(tickInterval)
+})
+
+// ask_user 内联选项面板
+const askUserQuestion = computed(() => {
+  // 提交后等待后端响应期间隐藏面板，避免双重提交
+  if (!projectStore.isWaitingUser || isAskSubmitting.value) return ''
+  const evts = projectStore.events
+  // ★ 优先从最近的 user_input_required 事件取 question（更可靠，route_after_agent 主动 emit）
+  for (let i = evts.length - 1; i >= 0; i--) {
+    const e = evts[i]
+    if (e.event_type === 'user_input_required') {
+      const q = e.detail?.question || e.detail?.message || ''
+      if (q && q !== '等待您的输入...') return q
+    }
+    if (e.event_type === 'tool_call_result' || e.event_type === 'tool_call_error') break
+  }
+  // 兜底：从 tool_call_start 取（早期实现路径）
+  for (let i = evts.length - 1; i >= 0; i--) {
+    const e = evts[i]
+    if (e.event_type === 'tool_call_start' && e.detail?.tool === 'ask_user') {
+      return e.detail?.arguments?.question || e.detail?.question || ''
+    }
+    if (e.event_type === 'tool_call_result' || e.event_type === 'tool_call_error') break
+  }
+  return ''
+})
+
 // 文档上传
 interface UploadedFile {
   name: string
@@ -237,6 +305,8 @@ interface UploadedFile {
 }
 const uploadedFiles = ref<UploadedFile[]>([])
 const uploading = ref(false)
+// 新建项目 API 调用期间显示提交反馈（避免空窗 200-500ms 让用户觉得没反应）
+const submittingNewProject = ref(false)
 
 const examples = [
   { label: '在线教育平台', text: '做一个在线教育平台，支持课程管理、学生注册、在线考试' },
@@ -263,12 +333,21 @@ const messages = computed(() => {
 })
 
 // 当前正在执行的工具（从 tool_call_start 到 tool_call_result/error 期间持续显示）
+// ask_user 触发 interrupt 时不会实际执行，等用户输入 → 标记为 'waiting_user' 状态
+// 而不是一直显示"执行中"（永远不会有 result 事件）
 const currentToolCall = computed(() => {
+  if (isWaitingUser.value) return null
   const evts = projectStore.events
   for (let i = evts.length - 1; i >= 0; i--) {
-    const type = evts[i].event_type
+    const e = evts[i]
+    const type = e.event_type
     if (type === 'tool_call_result' || type === 'tool_call_error') return null
-    if (type === 'tool_call_start') return evts[i].detail?.tool || null
+    if (type === 'tool_call_start') {
+      const tool = e.detail?.tool || null
+      // ask_user 不需要"执行中"状态，路由层会立即跳到 human_input
+      if (tool === 'ask_user') return null
+      return tool
+    }
   }
   return null
 })
@@ -278,7 +357,15 @@ const toolCallList = computed<ToolCallEntry[]>(() => {
   const list: ToolCallEntry[] = []
   for (const e of projectStore.events) {
     if (e.event_type === 'tool_call_start') {
-      list.push({ name: e.detail?.tool || 'unknown', status: 'running', statusLabel: '执行中' })
+      const tool = e.detail?.tool || 'unknown'
+      // ask_user 永远不会触发 tool_call_result，路由层直接跳 human_input
+      // 提前标记为"等待输入"，避免右侧面板一直显示"执行中"
+      const isAskUser = tool === 'ask_user'
+      list.push({
+        name: tool,
+        status: isAskUser ? 'waiting' : 'running',
+        statusLabel: isAskUser ? '等待输入' : '执行中',
+      })
     } else if (e.event_type === 'tool_call_result') {
       const r = [...list].reverse().find(t => t.status === 'running')
       if (r) { r.status = 'success'; r.statusLabel = '完成'; r.duration = e.detail?.duration_ms }
@@ -315,6 +402,7 @@ const statusLabel = computed(() => {
 })
 
 const inputPlaceholder = computed(() => {
+  if (isAskSubmitting.value) return '正在提交您的回答...'
   if (isGenerating.value && !isPaused.value) return 'Agent 正在处理中...'
   if (isPaused.value) return '请输入您的回复...'
   return '描述你的项目需求...'
@@ -334,13 +422,18 @@ watch([messages, streamingText], () => {
   })
 }, { deep: true })
 
-watch(() => projectStore.chatHistory.length, async () => {
+// 防抖保存 chat-history（避免 watch 频繁触发 + 与 sendMessage 时序错乱）
+let saveChatTimer: number | null = null
+watch(() => projectStore.chatHistory.length, () => {
   const pid = projectStore.currentProjectId
-  if (pid && projectStore.chatHistory.length > 0) {
+  if (!pid || projectStore.chatHistory.length === 0) return
+  if (saveChatTimer) clearTimeout(saveChatTimer)
+  saveChatTimer = window.setTimeout(async () => {
+    saveChatTimer = null
     try {
       await saveChatHistory(pid, projectStore.chatHistory)
     } catch {}
-  }
+  }, 300)
 })
 
 // Methods
@@ -392,6 +485,51 @@ async function handleFileSelect(e: Event) {
   }
 }
 
+// ask_user 提交防抖
+const isAskSubmitting = ref(false)
+
+// 恢复生成后重置提交标志：每次 agent_thinking 事件代表新一轮开始
+watch(() => projectStore.agentStartedAt, (newStart) => {
+  if (newStart > 0) isAskSubmitting.value = false
+})
+// 完成/失败时也重置
+watch(() => projectStore.completionStatus, (st) => {
+  if (st === 'success' || st === 'error') isAskSubmitting.value = false
+})
+
+async function handleAskUserSubmit(answer: string) {
+  const msg = answer.trim()
+  if (!msg || !projectStore.currentProjectId) return
+  if (isAskSubmitting.value) return
+
+  isAskSubmitting.value = true
+  projectStore.isWaitingUser = false
+
+  // ★ 修复卡住：提交后立即标记为生成中 + 重置计时器，让前端显示流式思考动画
+  // （后端 resume 后会发 agent_thinking 事件，但前端需要先进入 generating 状态）
+  const s = projectStore.sessions[projectStore.currentProjectId]
+  if (s) {
+    s.isGenerating = true
+    s.agentStartedAt = Date.now()
+  }
+
+  // ★ 修复重复 addUserMessage：先检查 store 是不是已经有相同内容的 user 消息
+  // （watch chatHistory 触发的 saveChatHistory 回包可能让前端重复 load）
+  const dup = projectStore.chatHistory.find(
+    m => m.role === 'user' && m.content === msg
+  )
+  if (!dup) {
+    projectStore.addUserMessage(msg)
+  }
+
+  try {
+    await sendMessage(projectStore.currentProjectId, msg)
+  } catch (e) {
+    console.error('Failed to send ask_user answer:', e)
+    isAskSubmitting.value = false
+  }
+}
+
 async function handleSend() {
   const msg = inputMessage.value.trim()
   if (!msg) return
@@ -399,26 +537,53 @@ async function handleSend() {
   inputMessage.value = ''
 
   if (!projectStore.currentProjectId) {
-    // 新建项目：创建会话 + 提交 + 启动 SSE
+    // 新建项目：调用 create API 拿到真 id → openSession → 显示用户消息 → 启动 SSE
+    // ★ 关键修复：拿到真 id 后再 openSession（避免 tempId race 丢消息）
+    //   等待期间用 welcome 区域显示"提交中..."反馈
+    const name = msg.length > 20 ? msg.substring(0, 20) + '...' : msg
+    submittingNewProject.value = true
     try {
-      const name = msg.length > 20 ? msg.substring(0, 20) + '...' : msg
       const { data } = await generateProject({ requirement: msg, project_name: name })
-      // 在 store 中创建会话
+      // 后端确认后，create session + 显示用户消息 + 启动 SSE
       projectStore.openSession(data.project_id, name)
-      // 补充用户消息（openSession 不含初始用户消息）
       projectStore.addUserMessage(msg)
+      // 立即把会话标为 generating（不等 SSE 第一个事件）
+      const s = projectStore.sessions[data.project_id]
+      if (s) {
+        s.isGenerating = true
+        s.agentStartedAt = Date.now()
+      }
       startSSE(data.project_id)
     } catch (e) {
       console.error('Failed to create project:', e)
+      ElMessage.error('创建项目失败，请重试')
+    } finally {
+      submittingNewProject.value = false
     }
   } else {
     // 已有会话：重置询问状态 + 发送消息
     projectStore.isWaitingUser = false
-    try {
+    // ★ 立即 set isGenerating（不等 SSE 第一个事件）
+    const s = projectStore.sessions[projectStore.currentProjectId]
+    if (s) {
+      s.isGenerating = true
+      s.agentStartedAt = Date.now()
+    }
+    // 先检查是否已存在（避免和 watch 保存回包重复）
+    const dup = projectStore.chatHistory.find(
+      m => m.role === 'user' && m.content === msg
+    )
+    if (!dup) {
       projectStore.addUserMessage(msg)
+    }
+    try {
       await sendMessage(projectStore.currentProjectId, msg)
     } catch (e) {
       console.error('Failed to send message:', e)
+      if (s) {
+        s.isGenerating = false
+        s.agentStartedAt = 0
+      }
     }
   }
 }
@@ -580,6 +745,17 @@ onUnmounted(() => {
 .thinking-dots span:nth-child(2) { animation-delay: -0.16s; }
 @keyframes thinking-pulse { 0%, 80%, 100% { transform: scale(0.6); opacity: 0.4; } 40% { transform: scale(1); opacity: 1; } }
 .thinking-label { font-size: var(--text-xs); color: var(--color-text-tertiary); font-weight: var(--weight-medium); }
+.thinking-elapsed {
+  margin-left: auto;
+  font-size: var(--text-xs);
+  color: var(--color-text-tertiary);
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+  background: var(--color-bg-tertiary);
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono, ui-monospace, monospace);
+}
 .streaming-text { font-size: var(--text-sm); color: var(--color-text-secondary); line-height: var(--leading-relaxed); white-space: pre-wrap; word-break: break-word; }
 .cursor-blink { color: var(--color-accent); animation: blink 1s infinite; }
 @keyframes blink { 0%, 50% { opacity: 1; } 51%, 100% { opacity: 0; } }
@@ -599,7 +775,9 @@ onUnmounted(() => {
 .tool-executing { display: flex; align-items: center; gap: var(--space-3); font-size: var(--text-sm); color: var(--color-text-secondary); }
 .tool-spinner { width: 16px; height: 16px; border: 2px solid var(--color-border); border-top-color: var(--color-accent); border-radius: 50%; animation: spin 0.8s linear infinite; }
 .system-message { justify-content: center; }
-.system-bubble { display: inline-flex; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-3); background: var(--color-surface-hover); border-radius: var(--radius-md); font-size: var(--text-xs); color: var(--color-text-tertiary); }
+.system-bubble { display: inline-flex; align-items: flex-start; gap: var(--space-2); padding: var(--space-2) var(--space-3); background: var(--color-surface-hover); border-radius: var(--radius-md); font-size: var(--text-xs); color: var(--color-text-tertiary); max-width: 90%; }
+.system-bubble-error { background: rgba(239, 68, 68, 0.08); color: var(--color-error); border: 1px solid rgba(239, 68, 68, 0.2); }
+.system-bubble-text { white-space: pre-wrap; word-break: break-word; line-height: 1.6; flex: 1; }
 /* Right Panel */
 .right-panel { width: 320px; border-left: 1px solid var(--color-border); background: var(--color-surface); display: flex; flex-direction: column; flex-shrink: 0; overflow: hidden; }
 .panel-header { display: flex; align-items: center; justify-content: space-between; padding: var(--space-3) var(--space-4); border-bottom: 1px solid var(--color-border); }
@@ -623,6 +801,7 @@ onUnmounted(() => {
 .status-running { background: var(--color-accent-subtle); color: var(--color-accent); }
 .status-success { background: rgba(16, 185, 129, 0.1); color: var(--color-success); }
 .status-error { background: rgba(239, 68, 68, 0.1); color: var(--color-error); }
+.status-waiting { background: rgba(245, 158, 11, 0.1); color: var(--color-warning); }
 .tool-duration { font-size: var(--text-xs); color: var(--color-text-tertiary); margin-top: var(--space-1); font-family: var(--font-mono); }
 .tool-error { font-size: var(--text-xs); color: var(--color-error); margin-top: var(--space-1); word-break: break-word; }
 /* Input */
