@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
-import { ref } from 'vue'
+import { ref, computed } from 'vue'
 import type { ModelConfig, RoutingRule } from '@/types'
-import { listModels, getRouting } from '@/api/model'
+import { listModels, getRouting, setDefaultModel } from '@/api/model'
 
 export const useModelStore = defineStore('model', () => {
   const models = ref<ModelConfig[]>([])
@@ -17,5 +17,12 @@ export const useModelStore = defineStore('model', () => {
     routingRules.value = data.rules || []
   }
 
-  return { models, routingRules, fetchModels, fetchRouting }
+  async function setDefault(id: number) {
+    await setDefaultModel(id)
+    await fetchModels()
+  }
+
+  const defaultModel = computed(() => models.value.find(m => m.is_default) || null)
+
+  return { models, routingRules, fetchModels, fetchRouting, setDefault, defaultModel }
 })

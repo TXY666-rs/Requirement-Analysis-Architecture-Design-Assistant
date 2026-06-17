@@ -46,6 +46,16 @@ async def update_model(
     return await service.update_model(model_id, req, user["user_id"], ip=request.client.host)
 
 
+@router.put("/{model_id}/set-default")
+async def set_default_model(
+    model_id: int,
+    user: dict = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+):
+    service = ModelConfigService(session)
+    return await service.set_default_model(model_id, user["user_id"])
+
+
 @router.delete("/{model_id}")
 async def delete_model(
     model_id: int,

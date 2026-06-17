@@ -18,7 +18,7 @@ def create_app() -> FastAPI:
     app = FastAPI(
         title="需求分析与架构设计助手 API",
         version=settings.APP_VERSION,
-        description="基于 Multi-Agent 的需求分析与架构设计平台",
+        description="需求分析与架构设计助手",
         lifespan=lifespan,
     )
 

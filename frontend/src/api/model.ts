@@ -35,6 +35,10 @@ export function testModelById(id: number) {
   return api.post(`/api/v2/models/${id}/test`)
 }
 
+export function setDefaultModel(id: number) {
+  return api.put(`/api/v2/models/${id}/set-default`)
+}
+
 export function getRouting() {
   return api.get('/api/v2/models/routing')
 }

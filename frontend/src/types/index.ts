@@ -90,3 +90,17 @@ export interface EmbeddingConfig {
   is_active: boolean
   created_at: string
 }
+
+export interface ContextBreakdown {
+  total: number
+  window_size: number
+  usage_ratio: number
+  breakdown: {
+    system_prompt: number
+    artifacts: number
+    tools: number
+    messages: number
+    uploaded_docs: number
+  }
+  compressed: boolean
+}

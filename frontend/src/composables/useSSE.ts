@@ -25,12 +25,17 @@ export function useSSE() {
       projectId,
       authStore.token,
       (event) => projectStore.handleEvent(event),
-      () => {
-        // onError: SSE 连接彻底关闭
+      (err) => {
+        // onError: SSE 连接彻底关闭或鉴权失败
         const s = projectStore.sessions[projectId]
         if (s) {
           s.isGenerating = false
           s.eventSource = null
+        }
+        // ★ B19 修复：鉴权失败时登出跳转（与 api/index.ts 401 处理对齐）
+        if (err.type === 'SSE auth failed') {
+          authStore.logout()
+          window.location.href = '/login'
         }
       },
     )

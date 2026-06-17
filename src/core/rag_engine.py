@@ -75,9 +75,39 @@ class HybridRAGEngine:
         return self._vector_stores[cache_key]
 
     def _init_bm25(self, documents: list[str]):
-        """初始化 BM25 索引"""
-        tokenized_docs = [doc.lower().split() for doc in documents]
+        """初始化 BM25 索引
+
+        ★ B20 修复：旧代码 `doc.lower().split()` 对中文完全失效——
+        中文按空格切分后整句不匹配查询，BM25 分数恒为 0。
+        现在用 jieba 分词（中文场景必需），jieba 不可用时降级为字符级切分。
+        """
+        tokenized_docs = [self._tokenize(doc) for doc in documents]
         self._bm25_index = BM25Okapi(tokenized_docs)
+
+    @staticmethod
+    def _tokenize(text: str) -> list[str]:
+        """统一分词：英文按空格、中文用 jieba（降级字符切分）。
+
+        ★ B20 修复：BM25 与查询必须用同一套分词，否则中文检索失效。
+        """
+        if not text:
+            return []
+        try:
+            import jieba
+            # jieba 对中英文混合文本都能处理，英文按空格、中文按词
+            return [t for t in jieba.cut_for_search(text.lower()) if t.strip()]
+        except Exception:
+            # jieba 未安装 — 降级：中文按字符、英文按空格的混合策略
+            # 比纯 split() 强：至少中文单字能匹配
+            tokens: list[str] = []
+            for part in text.lower().split():
+                # 纯 ASCII（英文/数字）整段保留
+                if part.isascii():
+                    tokens.append(part)
+                else:
+                    # 含中文 — 按字符切分（单字粒度，召回率高但精度低，仅作降级）
+                    tokens.extend(list(part))
+            return tokens
 
     def _init_reranker(self):
         """初始化 Cross-Encoder 重排序器"""
@@ -172,17 +202,33 @@ class HybridRAGEngine:
             logger.warning("BM25 索引初始化失败", error=str(e))
 
     def _bm25_search(self, query: str, top_k: int) -> list[RetrievalResult]:
-        """BM25 检索"""
+        """BM25 检索
+
+        ★ B20 修复：查询分词与索引保持一致（_tokenize）。
+        ★ B23 修复：过滤掉分数 ≤ 0 的无关文档，避免把噪声塞进 RRF 融合。
+        """
         self._ensure_bm25()
         if self._bm25_index is None:
             return []
 
-        tokenized_query = query.lower().split()
+        tokenized_query = self._tokenize(query)
+        if not tokenized_query:
+            return []
         scores = self._bm25_index.get_scores(tokenized_query)
 
-        top_indices = np.argsort(scores)[::-1][:top_k]
+        # ★ B23 修复：只保留正分文档，按分数降序取 top_k
+        # BM25 对完全不相关的文档分数可能为 0，旧代码直接 argsort 会把它们塞进结果
+        threshold = getattr(self.settings, "RAG_SCORE_THRESHOLD", 0.0) or 0.0
+        # 配置阈值通常为 [0,1] 的相似度，但 BM25 原始分可能 >1，这里取 max(threshold, 0)
+        # 仅过滤明显无关（≤0）的文档，阈值过高会误伤 BM25 的高分
+        positive_mask = scores > max(threshold, 0.0)
+        valid_indices = np.where(positive_mask)[0]
+        if len(valid_indices) == 0:
+            return []
+        # 在正分文档中按分数降序取 top_k
+        valid_indices = valid_indices[np.argsort(scores[valid_indices])[::-1][:top_k]]
         results = []
-        for idx in top_indices:
+        for idx in valid_indices:
             if idx < len(self._documents):
                 results.append(RetrievalResult(
                     content=self._documents[idx],
@@ -227,6 +273,11 @@ class HybridRAGEngine:
 
         if reranker is None or not results:
             # 降级：直接返回
+            if reranker is None and results:
+                logger.info(
+                    "Cross-encoder 未加载，跳过 reranking，直接返回 RRF 排序",
+                    result_count=len(results),
+                )
             return [
                 RerankedResult(
                     content=r.content,

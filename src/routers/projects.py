@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import AsyncGenerator
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Query, UploadFile, File
-from fastapi.responses import StreamingResponse
+from fastapi.responses import StreamingResponse, FileResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -37,24 +37,49 @@ class ConfirmRequest(BaseModel):
 
 
 async def check_rate_limit(request: Request, user: dict = Depends(get_current_user)):
-    """按用户 + IP 双维度限流"""
-    client_ip = request.client.host
-    user_id = user["user_id"]
+    """按用户 + IP 双维度限流
 
-    ip_key = f"{settings.REDIS_KEY_PREFIX}rate:ip:{client_ip}"
-    ip_count = await redis_client.incr(ip_key)
-    if ip_count == 1:
-        await redis_client.expire(ip_key, settings.RATE_LIMIT_PERIOD)
-    if ip_count > settings.RATE_LIMIT_REQUESTS:
-        raise RateLimitError(f"IP rate limit exceeded")
+    ★ B7 修复：
+    1. Redis 不可用时降级放行（不抛 500），避免基础设施抖动拖垮全站核心 API。
+    2. incr + expire 用 Lua 脚本原子化，避免 incr 后崩溃导致 key 永不过期、IP 被锁死。
+    """
+    try:
+        client_ip = request.client.host if request.client else "unknown"
+        user_id = user["user_id"]
 
-    user_key = f"{settings.REDIS_KEY_PREFIX}rate:user:{user_id}"
-    user_count = await redis_client.incr(user_key)
-    if user_count == 1:
-        await redis_client.expire(user_key, settings.RATE_LIMIT_PERIOD)
-    user_limit = settings.RATE_LIMIT_REQUESTS * 2
-    if user_count > user_limit:
-        raise RateLimitError(f"User rate limit exceeded")
+        # 原子化的 incr + expire（仅首次设置 TTL），避免竞态导致永久锁死
+        incr_expire_script = """
+        local cnt = redis.call('INCR', KEYS[1])
+        if cnt == 1 then
+            redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))
+        end
+        return cnt
+        """
+
+        ip_key = f"{settings.REDIS_KEY_PREFIX}rate:ip:{client_ip}"
+        ip_count = await redis_client.eval(
+            incr_expire_script, 1, ip_key, settings.RATE_LIMIT_PERIOD
+        )
+        if ip_count > settings.RATE_LIMIT_REQUESTS:
+            raise RateLimitError("IP rate limit exceeded")
+
+        user_key = f"{settings.REDIS_KEY_PREFIX}rate:user:{user_id}"
+        user_count = await redis_client.eval(
+            incr_expire_script, 1, user_key, settings.RATE_LIMIT_PERIOD
+        )
+        user_limit = settings.RATE_LIMIT_REQUESTS * 2
+        if user_count > user_limit:
+            raise RateLimitError("User rate limit exceeded")
+    except RateLimitError:
+        # 真正的限流命中 — 正常抛出，让上游返回 429
+        raise
+    except Exception as e:
+        # Redis 故障（连接拒绝 / 超时）— 降级放行，不让基础设施抖动拖垮核心 API
+        # 仅记录日志，不阻塞业务
+        import structlog
+        structlog.get_logger().warning(
+            "限流 Redis 不可用，降级放行", error=str(e)
+        )
 
 
 @router.post("/api/v2/generate", response_model=GenerateResponse)
@@ -108,12 +133,33 @@ async def stream_progress(
             pass
 
         if not already_running:
+            # ★ B12 修复：SSE 断线重连时，第一个连接刚关但 project.status 还没被
+            # 后台任务改成 running，第二个连接会误判 not already_running 而二次
+            # 调用 start_generation，导致两个 graph 并发跑同一 thread_id、状态互相覆盖。
+            # 用 Redis SETNX 加短时分布式锁保证启动幂等。
             gen_service = GenerationService(redis_client)
+            lock_key = f"{settings.REDIS_KEY_PREFIX}gen_lock:{project_id}"
             try:
-                await gen_service.start_generation(project_id, user_id=user["user_id"])
-            except ValueError as e:
-                yield f"data: {json.dumps({'error': str(e)})}\n\n"
-                return
+                # SET NX EX：仅当 key 不存在时设置，30 秒自动过期（兜底释放）
+                acquired = await redis_client.set(lock_key, "1", nx=True, ex=30)
+            except Exception:
+                # Redis 故障时退化为旧逻辑（不阻塞业务）
+                acquired = True
+            if acquired:
+                try:
+                    await gen_service.start_generation(project_id, user_id=user["user_id"])
+                except ValueError as e:
+                    yield f"data: {json.dumps({'error': str(e)})}\n\n"
+                    return
+                finally:
+                    # 启动成功后释放锁，允许后续必要的恢复（如服务重启后重连）
+                    try:
+                        await redis_client.delete(lock_key)
+                    except Exception:
+                        pass
+            else:
+                # 其它连接正在启动 generation，本连接只订阅事件流即可
+                pass
 
         if already_running:
             try:
@@ -212,7 +258,7 @@ async def confirm_action(
     """用户确认/修改/跳过"""
     gen_service = GenerationService(redis_client)
     feedback = req.feedback or req.action
-    await gen_service.resume_generation(project_id, feedback)
+    await gen_service.resume_generation(project_id, feedback, user_id=user["user_id"])
     return {"project_id": project_id, "status": "resumed", "action": req.action}
 
 
@@ -330,10 +376,16 @@ async def upload_document(
         pass
 
     # 文档向量化存入 ChromaDB（供 Agent 按需检索）
+    # ★ B8 修复：vectorize_document 是同步函数，内部触发 OpenAI Embeddings 同步 HTTP
+    # 请求（可能数秒到数十秒），在 async 路由中直接调用会阻塞整个 worker 事件循环，
+    # 导致期间所有 SSE / API 卡顿。用 asyncio.to_thread 推到线程池执行。
+    import asyncio
     chunks_created = 0
     try:
         from src.core.doc_vectorizer import vectorize_document
-        chunks_created = vectorize_document(project_id, filename, text)
+        chunks_created = await asyncio.to_thread(
+            vectorize_document, project_id, filename, text
+        )
     except Exception as e:
         import structlog
         structlog.get_logger().warning("文档向量化失败", filename=filename, error=str(e))
@@ -583,6 +635,29 @@ async def download_project(
         buffer,
         media_type="application/zip",
         headers={"Content-Disposition": f"attachment; filename={project_id}.zip"},
+    )
+
+
+@router.get("/api/v2/projects/{project_id}/download-file")
+async def download_file(
+    project_id: str,
+    path: str = Query(..., description="相对于 OUTPUT_DIR 的文件路径"),
+    user: dict = Depends(get_current_user),
+):
+    """下载单个导出文件（export_markdown 工具生成的 .md 文件）"""
+    output_dir = Path(settings.OUTPUT_DIR)
+    # 解析并规范化路径，防止路径穿越
+    file_path = (output_dir / path).resolve()
+    # 确保文件在 OUTPUT_DIR 范围内
+    if not str(file_path).startswith(str(output_dir.resolve())):
+        raise HTTPException(status_code=400, detail="无效的文件路径")
+    if not file_path.exists() or not file_path.is_file():
+        raise HTTPException(status_code=404, detail="文件不存在")
+
+    return FileResponse(
+        path=str(file_path),
+        filename=file_path.name,
+        media_type="text/markdown",
     )
 
 

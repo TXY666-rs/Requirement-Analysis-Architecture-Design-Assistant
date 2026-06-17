@@ -1,16 +1,39 @@
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
-import type { SSEEvent } from '@/types'
+import type { SSEEvent, ContextBreakdown } from '@/types'
 
 export interface ChatMessage {
+  /** 稳定唯一 id（B16 修复：用作 v-for key，避免用 index 导致 DOM 复用错乱） */
+  id: string
   role: 'user' | 'ai' | 'system'
   content: string
   tool_calls?: string[]
   thinking?: string
   timestamp?: string
+  /** 继续对话建议（来自后端 detail.suggestions） */
+  suggestions?: string[]
 }
 
 export type CompletionStatus = 'idle' | 'success' | 'error'
+
+/**
+ * 生成稳定的消息 id（B16 修复）。
+ * 同毫秒内也能保证唯一性（自增计数器兜底）。
+ */
+let _msgSeq = 0
+function nextMsgId(): string {
+  _msgSeq += 1
+  return `msg-${Date.now()}-${_msgSeq}`
+}
+
+/**
+ * 每个 session 保留的最大事件数（B6 修复）。
+ * 长会话中 thinking chunks 等事件会高频产生，无限增长会导致：
+ *  - 内存随会话时长线性增长
+ *  - ChatView 中遍历 events 的 computed（allArtifacts/currentToolCall 等）每次重渲染都全量扫描
+ * thinking 文本已聚合到 streamingThinking 字段，裁剪历史不影响展示。
+ */
+const MAX_EVENTS = 500
 
 /** 单个会话的独立状态 */
 interface SessionState {
@@ -27,6 +50,8 @@ interface SessionState {
   eventSource: EventSource | null
   /** Agent 开始思考的 unix ms（用于前端计时） */
   agentStartedAt: number
+  /** 上下文容量指标（来自后端 context_metrics 事件） */
+  contextMetrics: ContextBreakdown | null
 }
 
 function createSession(projectId: string, projectName = ''): SessionState {
@@ -42,6 +67,7 @@ function createSession(projectId: string, projectName = ''): SessionState {
     completionMessage: '',
     eventSource: null,
     agentStartedAt: 0,
+    contextMetrics: null,
   }
 }
 
@@ -78,6 +104,7 @@ export const useProjectStore = defineStore('project', () => {
   const completionMessage = computed(() => activeSession.value.completionMessage)
   const projectName = computed(() => activeSession.value.projectName)
   const agentStartedAt = computed(() => activeSession.value.agentStartedAt)
+  const contextMetrics = computed(() => activeSession.value.contextMetrics)
 
   /** 所有会话列表（用于侧边栏展示） */
   const sessionList = computed(() => Object.values(sessions.value))
@@ -135,6 +162,7 @@ export const useProjectStore = defineStore('project', () => {
   function addUserMessage(content: string) {
     const s = activeSession.value
     s.chatHistory.push({
+      id: nextMsgId(),
       role: 'user',
       content,
       timestamp: new Date().toISOString(),
@@ -148,6 +176,7 @@ export const useProjectStore = defineStore('project', () => {
   ) {
     const s = activeSession.value
     s.chatHistory.push({
+      id: nextMsgId(),
       role: 'ai',
       content,
       tool_calls: toolCalls,
@@ -159,6 +188,7 @@ export const useProjectStore = defineStore('project', () => {
   function addSystemMessage(content: string) {
     const s = activeSession.value
     s.chatHistory.push({
+      id: nextMsgId(),
       role: 'system',
       content,
       timestamp: new Date().toISOString(),
@@ -168,7 +198,11 @@ export const useProjectStore = defineStore('project', () => {
   /** 从历史数据恢复会话（点击已有项目时） */
   function loadHistory(projectId: string, projectName: string, history: ChatMessage[]) {
     openSession(projectId, projectName)
-    sessions.value[projectId].chatHistory = history
+    // ★ B16 修复：历史消息可能没有 id（旧数据/后端回灌），补齐以保证 v-for key 稳定
+    sessions.value[projectId].chatHistory = history.map((msg, idx) => ({
+      ...msg,
+      id: msg.id || `hist-${projectId}-${idx}`,
+    }))
   }
 
   // === SSE 事件处理 ===
@@ -179,6 +213,12 @@ export const useProjectStore = defineStore('project', () => {
     if (!s) return // 会话不存在，丢弃
 
     s.events.push(event)
+    // ★ B6 修复：events 数组无限增长会导致长会话内存与 CPU 双重退化。
+    // 保留最近 MAX_EVENTS 条；thinking chunks 已聚合到 streamingThinking 字段，
+    // 裁剪历史不影响展示。terminal 事件之后也不再追加。
+    if (s.events.length > MAX_EVENTS) {
+      s.events.splice(0, s.events.length - MAX_EVENTS)
+    }
     const detail = event.detail || {}
 
     // Agent thinking — 记录开始时间戳，供前端计算 elapsed
@@ -201,11 +241,13 @@ export const useProjectStore = defineStore('project', () => {
       s.isWaitingUser = detail.status === 'waiting_user'
       s.agentStartedAt = 0
       s.chatHistory.push({
+        id: nextMsgId(),
         role: 'ai',
         content: detail.message || '',
         tool_calls: detail.tool_calls,
         thinking: thinkingText,
         timestamp: new Date().toISOString(),
+        suggestions: Array.isArray(detail.suggestions) ? detail.suggestions : undefined,
       })
     }
 
@@ -214,6 +256,7 @@ export const useProjectStore = defineStore('project', () => {
       const tool = detail.tool || 'unknown'
       const preview = detail.result_preview || ''
       s.chatHistory.push({
+        id: nextMsgId(),
         role: 'system',
         content: `工具 ${tool} 执行完成${preview ? ': ' + String(preview).substring(0, 100) : ''}`,
         timestamp: new Date().toISOString(),
@@ -223,6 +266,7 @@ export const useProjectStore = defineStore('project', () => {
     // Tool call error
     if (event.event_type === 'tool_call_error') {
       s.chatHistory.push({
+        id: nextMsgId(),
         role: 'system',
         content: `工具调用失败: ${detail.error || '未知错误'}`,
         timestamp: new Date().toISOString(),
@@ -248,10 +292,11 @@ export const useProjectStore = defineStore('project', () => {
       const errLog = detail.log_path || ''
       // 取 traceback 最后 6 行关键堆栈（system 消息走纯文本，太多会刷屏）
       const tbLines = errTb
-        ? errTb.split('\n').filter(l => l.trim()).slice(-12).join('\n')
+        ? errTb.split('\n').filter((l: string) => l.trim()).slice(-12).join('\n')
         : ''
       const logHint = errLog ? `\n\n📄 完整 traceback: ${errLog}` : ''
       s.chatHistory.push({
+        id: nextMsgId(),
         role: 'system',
         content: `❌ 出错${errPhase ? `（${errPhase}）` : ''}: ${errMsg}${tbLines ? '\n\n' + tbLines : ''}${logHint}`,
         timestamp: new Date().toISOString(),
@@ -263,6 +308,7 @@ export const useProjectStore = defineStore('project', () => {
       s.completionMessage = detail.message || '已中断'
       s.agentStartedAt = 0
       s.chatHistory.push({
+        id: nextMsgId(),
         role: 'system',
         content: detail.message || '执行已中断',
         timestamp: new Date().toISOString(),
@@ -279,6 +325,11 @@ export const useProjectStore = defineStore('project', () => {
       s.isWaitingUser = true
       s.agentStartedAt = 0
       // agent_message 已通过 display_content 包含问题文本，此处不再 push 消息避免重复
+    }
+
+    // 上下文容量指标
+    if (event.event_type === 'context_metrics') {
+      s.contextMetrics = detail as unknown as ContextBreakdown
     }
   }
 
@@ -324,6 +375,7 @@ export const useProjectStore = defineStore('project', () => {
     projectName,
     sessionList,
     agentStartedAt,
+    contextMetrics,
     // session management
     openSession,
     openSessionTemp,

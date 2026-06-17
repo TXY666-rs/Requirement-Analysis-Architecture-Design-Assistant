@@ -29,6 +29,8 @@ class Settings(BaseSettings):
     DEFAULT_MODEL: str = "mimo-v2.5-pro"
     MODEL_MAX_TOKENS: int = 8192
     MODEL_TEMPERATURE: float = 0.1
+    CONTEXT_WINDOW_SIZE: int = 131072  # 模型上下文窗口大小（token 数），可通过 .env 覆盖
+    CONTEXT_COMPRESS_THRESHOLD: float = 0.7  # 上下文使用率超过此阈值触发压缩
 
     # === RAG ===
     CHROMA_DIR: str = "./chroma_db"

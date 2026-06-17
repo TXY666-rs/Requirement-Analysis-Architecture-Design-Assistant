@@ -127,7 +127,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted, watch } from 'vue'
+import { ref, onMounted, onUnmounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { listProjects, downloadProject, archiveProject } from '@/api/project'
@@ -250,6 +250,14 @@ async function handleArchive(projectId: string) {
 
 onMounted(() => {
   fetchProjects()
+})
+
+// ★ B27 修复：搜索防抖 timer 在卸载时必须清理，避免切走页面后仍发请求
+onUnmounted(() => {
+  if (searchTimer) {
+    clearTimeout(searchTimer)
+    searchTimer = null
+  }
 })
 </script>
 

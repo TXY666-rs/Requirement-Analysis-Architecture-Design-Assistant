@@ -51,6 +51,16 @@
                 </div>
               </div>
               <div class="model-actions">
+                <button
+                  v-if="!model.is_default"
+                  class="icon-btn set-default-btn"
+                  @click="handleSetDefault(model)"
+                  title="设为默认模型"
+                >
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
+                  </svg>
+                </button>
                 <button class="icon-btn" @click="handleTest(model)" title="测试连通性">
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                     <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
@@ -311,7 +321,7 @@
 
 <script setup lang="ts">
 import { ref, reactive, onMounted } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { useModelStore } from '@/stores/model'
 import {
   createModel, deleteModel, testModelDirect, testModelById,
@@ -363,11 +373,26 @@ async function handleCreate() {
     await createModel(newModel)
     ElMessage.success('创建成功')
     showAddDialog.value = false
+    // ★ B31 修复：关闭对话框后重置表单，避免再次打开看到上次输入
+    Object.assign(newModel, {
+      name: '', provider: 'openai', base_url: '', api_key: '',
+      model_name: '', max_tokens: 8192, temperature: 0.1, is_default: false,
+    })
     modelStore.fetchModels()
   } catch {}
 }
 
 async function handleDelete(row: ModelConfig) {
+  // ★ B17 修复：删除是不可逆操作，加二次确认避免误点（尤其可能删到默认/激活态模型）
+  try {
+    await ElMessageBox.confirm(
+      `确定删除模型「${row.model_name}」吗？此操作不可恢复。`,
+      '删除确认',
+      { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' }
+    )
+  } catch {
+    return // 用户取消
+  }
   try {
     await deleteModel(row.id)
     ElMessage.success('删除成功')
@@ -386,6 +411,15 @@ async function handleTest(row: ModelConfig) {
   } catch {}
 }
 
+async function handleSetDefault(row: ModelConfig) {
+  try {
+    await modelStore.setDefault(row.id)
+    ElMessage.success(`已切换默认模型为「${row.name}」(${row.model_name})`)
+  } catch (e) {
+    ElMessage.error('切换失败')
+  }
+}
+
 async function handleTestNew() {
   try {
     const { data } = await testModelDirect(newModel.base_url, newModel.api_key, newModel.model_name)
@@ -402,11 +436,26 @@ async function handleCreateEmbedding() {
     await createEmbedding(newEmbedding)
     ElMessage.success('创建成功')
     showEmbeddingDialog.value = false
+    // ★ B31 修复：重置 embedding 表单
+    Object.assign(newEmbedding, {
+      name: '', provider: 'openai', model_name: 'text-embedding-3-small',
+      api_key: '', base_url: '', dimensions: undefined,
+    })
     fetchEmbeddings()
   } catch {}
 }
 
 async function handleDeleteEmbedding(config: EmbeddingConfig) {
+  // ★ B17 修复：embedding 删除同样加二次确认
+  try {
+    await ElMessageBox.confirm(
+      `确定删除 embedding 配置「${config.model_name}」吗？此操作不可恢复。`,
+      '删除确认',
+      { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' }
+    )
+  } catch {
+    return
+  }
   try {
     await deleteEmbedding(config.id)
     ElMessage.success('删除成功')
@@ -677,6 +726,12 @@ async function handleTestNewEmbedding() {
   border-color: var(--color-error);
   color: var(--color-error);
   background: rgba(239, 68, 68, 0.05);
+}
+
+.icon-btn.set-default-btn:hover {
+  border-color: #a78bfa;
+  color: #a78bfa;
+  background: rgba(139, 92, 246, 0.08);
 }
 
 /* Empty State */

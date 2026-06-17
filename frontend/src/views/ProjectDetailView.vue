@@ -224,7 +224,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, h } from 'vue'
+import { ref, computed, onMounted, h, watch } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { getProject, downloadProject, getProjectTrace, getProjectLogs, getAgentOutputs } from '@/api/project'
@@ -239,20 +239,26 @@ import css from 'highlight.js/lib/languages/css'
 import sql from 'highlight.js/lib/languages/sql'
 import bash from 'highlight.js/lib/languages/bash'
 
-hljs.registerLanguage('javascript', javascript)
-hljs.registerLanguage('typescript', typescript)
-hljs.registerLanguage('java', java)
-hljs.registerLanguage('python', python)
-hljs.registerLanguage('xml', xml)
-hljs.registerLanguage('json', json_lang)
-hljs.registerLanguage('css', css)
-hljs.registerLanguage('sql', sql)
-hljs.registerLanguage('bash', bash)
+// 确保语言已注册（MarkdownRenderer 通常已注册，此处为独立访问 DetailView 时兜底）
+if (!hljs.getLanguage('javascript')) {
+  hljs.registerLanguage('javascript', javascript)
+  hljs.registerLanguage('typescript', typescript)
+  hljs.registerLanguage('java', java)
+  hljs.registerLanguage('python', python)
+  hljs.registerLanguage('xml', xml)
+  hljs.registerLanguage('json', json_lang)
+  hljs.registerLanguage('css', css)
+  hljs.registerLanguage('sql', sql)
+  hljs.registerLanguage('bash', bash)
+}
 
 const router = useRouter()
 const route = useRoute()
 
-const projectId = route.params.id as string
+// ★ B5 修复：projectId 改为 computed，路由参数变化时（如 /projects/A → /projects/B）响应式更新
+// 旧代码 `const projectId = route.params.id as string` 是一次性赋值，
+// router 未设 :key 时 Vue 复用同一组件实例，projectId 不会更新 → 显示脏数据
+const projectId = computed(() => route.params.id as string)
 const loading = ref(false)
 const downloading = ref(false)
 const activeTab = ref('code')
@@ -336,7 +342,7 @@ function statusType(s: string) {
 async function loadTrace() {
   loadingTrace.value = true
   try {
-    const { data } = await getProjectTrace(projectId)
+    const { data } = await getProjectTrace(projectId.value)
     agentTrace.value = data.agent_trace || []
     traceMeta.value = {
       total_tokens: data.total_tokens,
@@ -351,7 +357,7 @@ async function loadTrace() {
 async function loadLogs() {
   loadingLogs.value = true
   try {
-    const { data } = await getProjectLogs(projectId, {
+    const { data } = await getProjectLogs(projectId.value, {
       node: logNodeFilter.value || undefined,
       level: logLevelFilter.value || undefined,
       limit: 500,
@@ -366,7 +372,7 @@ async function loadLogs() {
 async function loadAgentOutputs() {
   loadingOutputs.value = true
   try {
-    const { data } = await getAgentOutputs(projectId)
+    const { data } = await getAgentOutputs(projectId.value)
     agentOutputs.value = data.outputs || []
   } catch {} finally {
     loadingOutputs.value = false
@@ -449,12 +455,13 @@ async function handleCopy() {
 async function handleDownload() {
   downloading.value = true
   try {
-    const response = await downloadProject(projectId)
+    const pid = projectId.value
+    const response = await downloadProject(pid)
     const blob = new Blob([response.data], { type: 'application/zip' })
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
     a.href = url
-    a.download = `${projectId}.zip`
+    a.download = `${pid}.zip`
     a.click()
     URL.revokeObjectURL(url)
     ElMessage.success('下载成功')
@@ -465,12 +472,30 @@ async function handleDownload() {
   }
 }
 
-onMounted(async () => {
+onMounted(() => {
+  loadAll()
+})
+
+// ★ B5 修复：路由参数变化（项目间跳转）时重新加载全部数据
+watch(projectId, (newId, oldId) => {
+  if (newId && newId !== oldId) {
+    // 重置上次项目的派生状态，避免新旧数据混显
+    projectData.value = null
+    allFiles.value = []
+    agentTrace.value = []
+    agentOutputs.value = []
+    activeFile.value = ''
+    activeContent.value = ''
+    loadAll()
+  }
+})
+
+async function loadAll() {
   loading.value = true
   // 文件可能不存在（失败的运行），但 trace/logs 仍需独立加载
   const loadFiles = (async () => {
     try {
-      const { data } = await getProject(projectId)
+      const { data } = await getProject(projectId.value)
       projectData.value = data
       allFiles.value = data.files || []
       if (allFiles.value.length > 0) {
@@ -484,7 +509,7 @@ onMounted(async () => {
     activeTab.value = 'agents'
   }
   loading.value = false
-})
+}
 </script>
 
 <script lang="ts">

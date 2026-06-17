@@ -16,6 +16,28 @@ class GenerationService:
 
     def __init__(self, redis: aioredis.Redis):
         self.redis = redis
+        # ★ B3 修复：持有 asyncio.Task 的强引用，避免被 GC 回收导致后台任务静默消失。
+        # 同时用作重入保护：同一 project 的旧任务存在时取消旧任务，避免并发跑同一 graph。
+        # key = project_id, value = (task, kind)  kind ∈ {"run", "resume"}
+        self._background_tasks: dict[str, asyncio.Task] = {}
+
+    def _track_task(self, project_id: str, coro, kind: str = "run") -> asyncio.Task:
+        """统一创建后台任务并持有强引用；同一 project 的旧任务会被取消（防竞态）。"""
+        # 取消同 project 的旧任务（B13 修复：连点 send_message 不再双写）
+        old = self._background_tasks.get(project_id)
+        if old and not old.done():
+            logger.warning("取消同 project 旧后台任务以避免竞态", project_id=project_id)
+            old.cancel()
+        task = asyncio.create_task(coro)
+        self._background_tasks[project_id] = task
+
+        def _cleanup(_t: asyncio.Task):
+            # 任务结束后从字典移除，避免内存无限增长
+            if self._background_tasks.get(project_id) is _t:
+                self._background_tasks.pop(project_id, None)
+
+        task.add_done_callback(_cleanup)
+        return task
 
     async def start_generation(self, project_id: str, user_id: int = 0):
         """后台启动 LangGraph 图执行"""
@@ -24,18 +46,17 @@ class GenerationService:
             raise ValueError(f"Project {project_id} not found")
 
         initial_state = json.loads(state_data)
-        asyncio.create_task(
-            self._run_graph_background(project_id, initial_state, user_id=user_id)
+        self._track_task(
+            project_id,
+            self._run_graph_background(project_id, initial_state, user_id=user_id),
+            kind="run",
         )
 
     async def send_message(self, project_id: str, message: str, user_id: int = 0):
         """发送用户消息，恢复对话（兼容 state 丢失的情况）
 
-        ★ 修复：检测 ask_user 后的阶段，决定是否追加 confirmed_phases
-        - 如果 artifacts 还没有 requirements（澄清阶段），用户答后**不**追加
-          confirmed_phases（让 LLM 知道还在澄清阶段，要继续推进到需求分析）
-        - 如果 artifacts 已有 requirements/architecture（确认阶段），用户答后追加
-          confirmed_phases（让 LLM 知道可以推进到下一步）
+        ★ 重构：confirmed_phases 推进逻辑已迁移到 graph.py 的 update_confirmed_phases 节点
+        （save_artifact 工具调用后由路由函数自动触发）。这里只做最朴素的 state 追加。
         """
         from src.core.graph import graph
 
@@ -49,47 +70,64 @@ class GenerationService:
             chat_history = list(current_state.values.get("chat_history", []))
             chat_history.append({"role": "user", "content": message})
 
-            update_payload = {
+            # ★ 同时更新 messages（保留 tool_calls + ToolMessage 上下文）
+            # _build_messages 优先读 messages，所以必须同步追加用户回复
+            messages = list(current_state.values.get("messages", []))
+            messages.append({"role": "user", "content": message})
+
+            await graph.aupdate_state(config, {
                 "chat_history": chat_history,
+                "messages": messages,
                 "human_feedback": message,
                 "current_phase": "user_message",
-                "isGenerating": True,
-            }
-
-            # 检测阶段：artifacts 已有 requirements 说明是「确认需求」阶段
-            # → 追加到 confirmed_phases，让 LLM 知道需求已确认
-            artifacts = current_state.values.get("artifacts", {}) or {}
-            if artifacts.get("requirements") and "requirements" not in (current_state.values.get("confirmed_phases") or []):
-                confirmed = list(current_state.values.get("confirmed_phases", []) or [])
-                confirmed.append("requirements")
-                update_payload["confirmed_phases"] = confirmed
-            if artifacts.get("architecture") and "architecture" not in (current_state.values.get("confirmed_phases") or []):
-                confirmed = list(current_state.values.get("confirmed_phases", []) or [])
-                confirmed.append("architecture")
-                update_payload["confirmed_phases"] = confirmed
-
-            await graph.aupdate_state(config, update_payload)
-            asyncio.create_task(self._resume_graph_background(project_id, config))
+            })
+            self._track_task(
+                project_id,
+                self._resume_graph_background(project_id, config),
+                kind="resume",
+            )
         else:
             # state 不在内存（服务重启 / 任务已结束）— 从磁盘加载历史重建 state
             await self._restart_with_history(project_id, message, user_id)
 
     async def _restart_with_history(self, project_id: str, new_message: str, user_id: int = 0):
-        """从磁盘历史重建 state 并重新启动 graph"""
+        """从磁盘历史重建 state 并重新启动 graph
+
+        ★ 修复：重建 state 时不仅恢复 chat_history，还要恢复：
+        - artifacts（requirements/architecture/final_prompt）
+        - confirmed_phases
+        - uploaded_docs
+        否则 LLM 会"忘记"已经确认过的阶段，重新问。
+        """
         import json as json_lib
         from pathlib import Path
 
-        # 从 project.json 加载历史对话
+        # 默认值
         chat_history = []
         project_name = project_id
+        artifacts = {}
+        confirmed_phases = []
         uploaded_docs = []
 
-        meta_path = Path(self.settings.OUTPUT_DIR) / project_id / "project.json"
+        meta_path = Path(settings.OUTPUT_DIR) / project_id / "project.json"
         if meta_path.exists():
             try:
                 meta = json_lib.loads(meta_path.read_text(encoding="utf-8"))
                 chat_history = list(meta.get("chat_history", []))
                 project_name = meta.get("project_name", project_id)
+                # ★ 从 project.json 恢复 artifacts + confirmed_phases + uploaded_docs
+                artifacts = dict(meta.get("artifacts", {}) or {})
+                # confirmed_phases 历史上没存过 project.json，兜底用 artifacts 推断
+                confirmed_phases = list(meta.get("confirmed_phases", []) or [])
+                if not confirmed_phases:
+                    # 推断规则：artifact 存在 = 该阶段已被用户确认过
+                    if artifacts.get("requirements"):
+                        confirmed_phases.append("requirements")
+                    if artifacts.get("architecture"):
+                        confirmed_phases.append("architecture")
+                    if artifacts.get("final_prompt"):
+                        confirmed_phases.append("final_prompt")
+                uploaded_docs = list(meta.get("uploaded_docs", []) or [])
             except Exception:
                 pass
 
@@ -104,34 +142,65 @@ class GenerationService:
         }, user_id)
         await self._update_project_status(project_id, "running")
 
-        # 构建 initial_state 启动新 graph 执行
+        # ★ 构建 initial_state：恢复全部 state 而不是只恢复 chat_history
         initial_state = {
             "project_id": project_id,
+            "user_id": str(user_id),
             "project_name": project_name,
+            "user_requirement": chat_history[0].get("content", "") if chat_history else new_message,
             "chat_history": chat_history,
             "messages": [],
+            "artifacts": artifacts,
+            "confirmed_phases": confirmed_phases,
+            "uploaded_docs": uploaded_docs,
             "current_phase": "user_message",
             "human_feedback": new_message,
         }
 
-        asyncio.create_task(self._run_graph_background(project_id, initial_state, user_id=user_id))
+        self._track_task(
+            project_id,
+            self._run_graph_background(project_id, initial_state, user_id=user_id),
+            kind="run",
+        )
 
-    async def resume_generation(self, project_id: str, feedback: str):
-        """恢复被 interrupt 暂停的图执行"""
+    async def resume_generation(self, project_id: str, feedback: str, user_id: int = 0):
+        """恢复被 interrupt 暂停的图执行
+
+        ★ B2 修复：当 graph 内存状态丢失（服务重启 / 后台任务已结束）时，
+        current_state 为 None，旧代码直接 current_state.values.get() 会抛 AttributeError。
+        现在 fallback 到 _restart_with_history 从磁盘重建 state。
+        """
         from src.core.graph import graph
 
         config = {"configurable": {"thread_id": project_id}}
 
-        # 追加用户反馈到对话历史
+        # 获取当前状态
         current_state = await graph.aget_state(config)
-        chat_history = list(current_state.values.get("chat_history", [])) if current_state else []
+
+        # ★ B2 修复：state 不在内存时走 _restart_with_history 重建，避免 AttributeError
+        if not current_state or not current_state.values:
+            logger.info("resume 时 state 已丢失，从磁盘重建", project_id=project_id)
+            await self._restart_with_history(project_id, feedback, user_id)
+            return
+
+        # state 在内存 — 追加用户反馈到对话历史
+        chat_history = list(current_state.values.get("chat_history", []))
         chat_history.append({"role": "user", "content": feedback})
+
+        # ★ 同步更新 messages（保留 tool_calls 上下文）
+        messages = list(current_state.values.get("messages", []))
+        messages.append({"role": "user", "content": feedback})
 
         await graph.aupdate_state(config, {
             "chat_history": chat_history,
+            "messages": messages,
             "human_feedback": feedback,
         })
-        asyncio.create_task(self._resume_graph_background(project_id, config))
+        self._track_task(
+            project_id,
+            self._resume_graph_background(project_id, config),
+            kind="resume",
+        )
 
     async def _run_graph_background(
         self, project_id: str, initial_state: dict, user_id: int = 0
@@ -140,6 +209,10 @@ class GenerationService:
         from src.core.graph import graph
 
         config = {"configurable": {"thread_id": project_id}}
+
+        # 注入 user_id 供 get_llm 查询用户模型配置
+        if user_id:
+            initial_state["user_id"] = str(user_id)
 
         # 兜底：确保 DB 记录存在
         await self._ensure_project_record(project_id, initial_state, user_id)

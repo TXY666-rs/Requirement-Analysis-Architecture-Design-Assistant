@@ -1,13 +1,9 @@
 """应用生命周期管理 — 启动校验 + 优雅关闭"""
 from contextlib import asynccontextmanager
-
 import structlog
 from sqlalchemy import text
-
 from src.core.database import engine
-
 logger = structlog.get_logger()
-
 
 @asynccontextmanager
 async def lifespan(app):

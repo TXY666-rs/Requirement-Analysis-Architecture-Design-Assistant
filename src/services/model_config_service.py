@@ -81,12 +81,46 @@ class ModelConfigService:
         await self.session.flush()
         await self.session.refresh(model)
 
+        # ★ O1 修复：用户修改模型配置后，清除该用户的 LLM 缓存实例，
+        # 否则旧的 base_url/api_key 仍被复用，需要重启服务才生效。
+        try:
+            from src.core.llm_router import invalidate_user_cache
+            invalidate_user_cache(user_id)
+        except Exception:
+            pass
+
         return self._to_response(model)
+
+    async def set_default_model(self, model_id: int, user_id: int) -> dict:
+        """将指定模型设为用户默认（清除其他默认）"""
+        model = await self.repo.get_by_id_and_user(model_id, user_id)
+        if not model:
+            raise NotFoundError("模型配置")
+
+        await self.repo.unset_defaults(user_id)
+        model.is_default = True
+        await self.session.flush()
+        await self.session.refresh(model)
+
+        try:
+            from src.core.llm_router import invalidate_user_cache
+            invalidate_user_cache(user_id)
+        except Exception:
+            pass
+
+        return {"status": "ok", "default_model_id": model_id, "model_name": model.model_name}
 
     async def delete_model(self, model_id: int, user_id: int, ip: str = "") -> None:
         deleted = await self.repo.delete_by_id_and_user(model_id, user_id)
         if not deleted:
             raise NotFoundError("模型配置")
+
+        # ★ O1 修复：删除模型配置时也清除缓存
+        try:
+            from src.core.llm_router import invalidate_user_cache
+            invalidate_user_cache(user_id)
+        except Exception:
+            pass
 
         await self.audit_repo.log(
             user_id, "model_delete", f"/api/v2/models/{model_id}",

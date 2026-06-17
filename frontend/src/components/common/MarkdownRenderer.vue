@@ -5,7 +5,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, onMounted, onUpdated, h } from 'vue'
+import { computed, ref, onMounted, onUnmounted, h } from 'vue'
 import MarkdownIt from 'markdown-it'
 import hljs from 'highlight.js/lib/core'
 import javascript from 'highlight.js/lib/languages/javascript'
@@ -105,10 +105,14 @@ function handleClick(e: MouseEvent) {
 onMounted(() => {
   containerRef.value?.addEventListener('click', handleClick)
 })
-onUpdated(() => {
-  // 确保 DOM 更新后仍绑定
+
+// ★ B26 修复：删除 onUpdated 中重复的 removeEventListener + addEventListener。
+// 旧代码流式输出时 MarkdownRenderer 频繁更新（每 chunk 一次），导致大量无谓的
+// add/remove 调用。addEventListener 同函数同类型本就幂等，无需在 onUpdated 重复绑定。
+// 只在 onUnmounted 解绑，避免内存泄漏。
+
+onUnmounted(() => {
   containerRef.value?.removeEventListener('click', handleClick)
-  containerRef.value?.addEventListener('click', handleClick)
 })
 </script>
 

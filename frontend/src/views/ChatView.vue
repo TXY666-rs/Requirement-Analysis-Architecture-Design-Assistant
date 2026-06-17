@@ -12,9 +12,20 @@
         </div>
       </div>
       <div class="header-actions">
-        <button class="panel-btn" :class="{ active: rightPanel === 'tools' }" @click="togglePanel('tools')">
-          <el-icon><Tools /></el-icon> 工具
-          <span v-if="toolCallList.length" class="badge">{{ toolCallList.length }}</span>
+        <!-- ★ 用户主动触发：前端按钮调用 generate_final_prompt -->
+        <button
+          v-if="canGenerateFinal"
+          class="header-action-btn"
+          :disabled="isGenerating || generatingFinal"
+          @click="handleGenerateFinal"
+          :title="'整合 requirements + architecture 为最终项目 Prompt'"
+        >
+          <el-icon><MagicStick /></el-icon>
+          {{ generatingFinal ? '生成中...' : '生成最终 Prompt' }}
+        </button>
+        <button class="panel-btn" :class="{ active: rightPanel === 'artifacts' }" @click="togglePanel('artifacts')">
+          <el-icon><Document /></el-icon> 产物
+          <span v-if="artifactList.length" class="badge">{{ artifactList.length }}</span>
         </button>
         <button v-if="isGenerating" class="interrupt-btn" @click="handleInterrupt">
           <el-icon><VideoPause /></el-icon> 中断
@@ -48,7 +59,9 @@
         </div>
 
         <!-- Messages -->
-        <div v-for="(msg, idx) in messages" :key="idx" class="message-wrapper" :class="`message-${msg.role}`">
+        <!-- ★ B16 修复：用 msg.id 作 key（store 中保证唯一稳定），
+             旧代码用 index 会导致 saveChatHistory 防抖回包重置 chatHistory 时 DOM 复用错乱 -->
+        <div v-for="msg in messages" :key="msg.id" class="message-wrapper" :class="`message-${msg.role}`">
           <div v-if="msg.role === 'user'" class="message user-message">
             <div class="message-avatar user-avatar">
               <el-icon :size="18"><User /></el-icon>
@@ -62,17 +75,32 @@
             </div>
             <div class="message-content ai-bubble">
               <div v-if="msg.thinking" class="thinking-collapse">
-                <div class="thinking-toggle" @click="toggleThinking(idx)">
-                  <el-icon :size="12" class="thinking-arrow" :class="{ expanded: expandedThinking.has(idx) }"><ArrowRight /></el-icon>
+                <div class="thinking-toggle" @click="toggleThinking(msg.id)">
+                  <el-icon :size="12" class="thinking-arrow" :class="{ expanded: expandedThinking.has(msg.id) }"><ArrowRight /></el-icon>
                   <span class="thinking-toggle-label">思考过程</span>
                 </div>
-                <div v-if="expandedThinking.has(idx)" class="thinking-body">{{ msg.thinking }}</div>
+                <div v-if="expandedThinking.has(msg.id)" class="thinking-body">{{ msg.thinking }}</div>
               </div>
               <div v-if="msg.tool_calls && msg.tool_calls.length" class="tool-call-inline">
                 <el-icon><Tools /></el-icon>
                 <span>{{ msg.tool_calls.join(', ') }}</span>
               </div>
               <MarkdownRenderer v-if="msg.content" :content="msg.content" />
+              <!-- 继续对话建议（ask_user 时不显示，避免和追问表单重复） -->
+              <div v-if="msg.suggestions && msg.suggestions.length && !isWaitingUser" class="suggestion-chips">
+                <div class="suggestion-chips-label">你可能想问</div>
+                <div class="suggestion-chips-list">
+                  <button
+                    v-for="(s, i) in msg.suggestions"
+                    :key="`${msg.id}-${i}`"
+                    class="suggestion-chip"
+                    :disabled="isGenerating"
+                    @click="handleSuggestionClick(s)"
+                  >
+                    {{ s }}
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
 
@@ -124,19 +152,27 @@
                 <div class="tool-spinner"></div>
                 <span>正在执行: <strong>{{ currentToolCall }}</strong></span>
                 <span v-if="elapsedSeconds > 0" class="thinking-elapsed">{{ elapsedSeconds }}s</span>
+                <!-- ★ 重复调用警告：同一种工具短时间内被反复调用 -->
+                <span v-if="currentToolCall === 'generate_final_prompt' && projectStore.events.filter(e => e.event_type === 'tool_call_start' && e.detail?.tool === 'generate_final_prompt').length > 1" class="repeat-call-warn">
+                  <el-icon :size="12"><WarningFilled /></el-icon> 重复调用
+                </span>
+                <span v-else-if="currentToolCall === 'update_artifact' && projectStore.events.filter(e => e.event_type === 'tool_call_start' && e.detail?.tool === 'update_artifact').length > 2" class="repeat-call-warn">
+                  <el-icon :size="12"><WarningFilled /></el-icon> 重复调用
+                </span>
               </div>
             </div>
           </div>
         </div>
 
-        <!-- Ask User Inline Panel -->
-        <div v-if="askUserQuestion" class="message-wrapper message-ai">
-          <div class="message ai-message">
+        <!-- Ask User Inline Panel (选项式 + 一条自定义输入) -->
+        <div v-if="askUserActive" class="message-wrapper message-ai ask-user-wrapper">
+          <div class="message ai-message ask-user-message">
             <div class="message-avatar ai-avatar">
               <el-icon :size="18"><ChatDotRound /></el-icon>
             </div>
-            <div class="message-content ai-bubble">
+            <div class="message-content ai-bubble ask-user-bubble">
               <AskUserPanel
+                :questions-data="askUserQuestionsData"
                 :question-text="askUserQuestion"
                 :disabled="isAskSubmitting"
                 @submit="handleAskUserSubmit"
@@ -146,30 +182,54 @@
         </div>
       </div>
 
-      <!-- Right Panel: Tool Calls -->
-      <div v-if="rightPanel === 'tools'" class="right-panel">
+      <!-- Right Panel: Artifacts (产物) -->
+      <div v-if="rightPanel === 'artifacts'" class="right-panel">
         <div class="panel-header">
-          <h3>工具调用</h3>
+          <h3>产物</h3>
           <button class="panel-close" @click="rightPanel = ''">
             <el-icon><Close /></el-icon>
           </button>
         </div>
         <div class="panel-content">
-          <div v-if="toolCallList.length" class="tool-list">
-            <div v-for="(tc, i) in toolCallList" :key="i" class="tool-card" :class="`tool-${tc.status}`">
-              <div class="tool-card-header">
-                <el-icon class="tool-icon"><Tools /></el-icon>
-                <span class="tool-name">{{ tc.name }}</span>
-                <span class="tool-status" :class="`status-${tc.status}`">{{ tc.statusLabel }}</span>
-              </div>
-              <div v-if="tc.duration" class="tool-duration">{{ tc.duration }}ms</div>
-              <div v-if="tc.error" class="tool-error">{{ tc.error }}</div>
+          <!-- Artifact list -->
+          <div class="artifact-section">
+            <div class="artifact-section-label">
+              <el-icon :size="12"><FolderOpened /></el-icon>
+              <span>工作文件</span>
+            </div>
+            <div
+              v-for="art in allArtifacts"
+              :key="art.type"
+              class="artifact-item"
+              :class="{ active: selectedArtifact === art.type, generated: art.generated }"
+              @click="art.generated ? selectArtifact(art.type) : null"
+            >
+              <el-icon :size="14" class="artifact-icon">
+                <Document v-if="art.generated" />
+                <Clock v-else />
+              </el-icon>
+              <span class="artifact-name">{{ art.label }}</span>
+              <span v-if="art.generated" class="artifact-meta">{{ art.charCount }} 字</span>
+              <span v-else class="artifact-pending">待生成</span>
             </div>
           </div>
-          <div v-else class="empty-panel">
-            <el-icon :size="32" color="var(--color-text-tertiary)"><Tools /></el-icon>
-            <p>暂无工具调用</p>
-            <p class="empty-hint">Agent 执行任务时调用的工具会显示在这里</p>
+
+          <!-- Selected artifact preview -->
+          <div v-if="selectedArtifactData" class="artifact-preview">
+            <div class="artifact-preview-header">
+              <el-icon :size="14"><Document /></el-icon>
+              <span>{{ selectedArtifactData.label }}</span>
+            </div>
+            <div class="artifact-preview-body">
+              <MarkdownRenderer :content="selectedArtifactData.content" />
+            </div>
+          </div>
+
+          <!-- Empty state -->
+          <div v-if="!allArtifacts.some(a => a.generated)" class="empty-panel">
+            <el-icon :size="32" color="var(--color-text-tertiary)"><Document /></el-icon>
+            <p>暂无产物</p>
+            <p class="empty-hint">Agent 生成的需求分析、架构设计会显示在这里</p>
           </div>
         </div>
       </div>
@@ -189,6 +249,10 @@
         </div>
       </div>
       <div class="input-wrapper">
+        <!-- Model switcher -->
+        <ModelSwitcher />
+        <!-- Context capacity indicator -->
+        <ContextCapacity v-if="projectStore.contextMetrics" :metrics="projectStore.contextMetrics" />
         <!-- Upload button -->
         <button class="upload-btn" :disabled="!projectStore.currentProjectId || uploading" @click="triggerUpload" :title="projectStore.currentProjectId ? '上传文档' : '请先发送一条消息创建项目'">
           <el-icon :size="18">
@@ -212,8 +276,10 @@
       </div>
       <div class="input-hint">
         <span v-if="uploading">正在解析文档...</span>
-        <span v-else-if="isGenerating && !isPaused">Agent 正在处理中...</span>
+        <span v-else-if="isGenerating && !isPaused && projectStore.completionStatus !== 'error'">Agent 正在处理中...</span>
+        <span v-else-if="isGenerating && !isPaused && projectStore.completionStatus === 'error'">执行出错，请查看下方错误信息后重试</span>
         <span v-else-if="isPaused">等待您的输入，按 Enter 发送</span>
+        <span v-else-if="projectStore.completionStatus === 'success'">✅ 任务已完成 · 可继续对话调整 / 重新生成</span>
         <span v-else>按 Enter 发送，Shift+Enter 换行 · 支持上传 PDF/Word/Markdown 等文档</span>
       </div>
     </div>
@@ -224,7 +290,7 @@
 import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { ChatDotRound } from '@element-plus/icons-vue'
+import { ChatDotRound, WarningFilled, MagicStick, Clock, FolderOpened } from '@element-plus/icons-vue'
 import { useProjectStore } from '@/stores/project'
 import { useAuthStore } from '@/stores/auth'
 import { useSSE } from '@/composables/useSSE'
@@ -234,6 +300,8 @@ import {
 } from '@/api/project'
 import MarkdownRenderer from '@/components/common/MarkdownRenderer.vue'
 import AskUserPanel from '@/components/common/AskUserPanel.vue'
+import ContextCapacity from '@/components/common/ContextCapacity.vue'
+import ModelSwitcher from '@/components/common/ModelSwitcher.vue'
 
 const router = useRouter()
 const route = useRoute()
@@ -243,11 +311,13 @@ const { startSSE, stopSSE } = useSSE()
 
 const messagesContainer = ref<HTMLElement | null>(null)
 const inputRef = ref<HTMLTextAreaElement | null>(null)
+// ★ B29 修复：删除 askUserInputRef（模板中没有 ref="askUserInputRef"，focus 调用永远拿到 null）
 const fileInputRef = ref<HTMLInputElement | null>(null)
 
 const inputMessage = ref('')
-const rightPanel = ref<'tools' | ''>('')
-const expandedThinking = ref(new Set<number>())
+const rightPanel = ref<'artifacts' | ''>('')
+// ★ B16 修复：key 改为 msg.id，expandedThinking 也基于 msg.id（string）保持一致
+const expandedThinking = ref(new Set<string>())
 const loadingHistory = ref(false)
 
 // === 思考/工具计时器 ===
@@ -272,12 +342,30 @@ onUnmounted(() => {
   if (tickInterval) clearInterval(tickInterval)
 })
 
-// ask_user 内联选项面板
-const askUserQuestion = computed(() => {
-  // 提交后等待后端响应期间隐藏面板，避免双重提交
-  if (!projectStore.isWaitingUser || isAskSubmitting.value) return ''
+// ask_user 内联状态 — 自由文本输入（无选项按钮）
+const askUserInput = ref('')
+const askUserActive = computed(() => {
+  return projectStore.isWaitingUser && !isAskSubmitting.value
+})
+
+// ★ 结构化问题数据（优先从 SSE event.detail.questions 获取）
+const askUserQuestionsData = computed(() => {
+  if (!projectStore.isWaitingUser) return undefined
   const evts = projectStore.events
-  // ★ 优先从最近的 user_input_required 事件取 question（更可靠，route_after_agent 主动 emit）
+  for (let i = evts.length - 1; i >= 0; i--) {
+    const e = evts[i]
+    if (e.event_type === 'user_input_required') {
+      const qs = e.detail?.questions
+      if (Array.isArray(qs) && qs.length > 0) return qs
+    }
+    if (e.event_type === 'tool_call_result' || e.event_type === 'tool_call_error') break
+  }
+  return undefined
+})
+
+const askUserQuestion = computed(() => {
+  if (!projectStore.isWaitingUser) return ''
+  const evts = projectStore.events
   for (let i = evts.length - 1; i >= 0; i--) {
     const e = evts[i]
     if (e.event_type === 'user_input_required') {
@@ -286,7 +374,6 @@ const askUserQuestion = computed(() => {
     }
     if (e.event_type === 'tool_call_result' || e.event_type === 'tool_call_error') break
   }
-  // 兜底：从 tool_call_start 取（早期实现路径）
   for (let i = evts.length - 1; i >= 0; i--) {
     const e = evts[i]
     if (e.event_type === 'tool_call_start' && e.detail?.tool === 'ask_user') {
@@ -294,7 +381,8 @@ const askUserQuestion = computed(() => {
     }
     if (e.event_type === 'tool_call_result' || e.event_type === 'tool_call_error') break
   }
-  return ''
+  // 兜底：没有 question 文本时，渲染一句默认提示
+  return 'Agent 想确认几个问题，请直接在下方输入您的回答。'
 })
 
 // 文档上传
@@ -314,21 +402,16 @@ const examples = [
   { label: '团队协作工具', text: '做一个团队协作工具，支持任务管理、文档共享、实时聊天' },
 ]
 
-// 工具调用条目（从 events 推导，切换会话时自动恢复）
-interface ToolCallEntry {
-  name: string
-  status: 'running' | 'success' | 'error'
-  statusLabel: string
-  duration?: number
-  error?: string
-}
+// ★ B29 修复：删除 ToolCallEntry interface + toolCallList computed（死代码）
 
 const messages = computed(() => {
   return projectStore.chatHistory.map(msg => ({
+    id: msg.id, // ★ B16 修复：透传 id 作为 v-for key
     role: msg.role || 'user',
     content: msg.content || '',
     tool_calls: msg.tool_calls || undefined,
     thinking: msg.thinking || '',
+    suggestions: msg.suggestions,
   }))
 })
 
@@ -352,29 +435,89 @@ const currentToolCall = computed(() => {
   return null
 })
 
-// 从 events 动态推导工具调用列表
-const toolCallList = computed<ToolCallEntry[]>(() => {
-  const list: ToolCallEntry[] = []
-  for (const e of projectStore.events) {
+// ★ B29 修复：删除 toolCallList computed（模板中未使用，是死代码）
+// 旧版 tool-card 面板已移除，currentToolCall computed 仍在使用，不删。
+
+// === 产物面板（Artifacts Panel）===
+interface ArtifactItem {
+  type: string
+  label: string
+  generated: boolean
+  charCount: number
+  content: string
+}
+
+const selectedArtifact = ref('')
+
+const allArtifacts = computed<ArtifactItem[]>(() => {
+  const evts = projectStore.events
+  const artifactMap: Record<string, { content: string; charCount: number }> = {}
+
+  // 收集 update_artifact 的 tool_call_start 事件（content 在 arguments 中）
+  const pendingArtifacts: Record<number, { type: string; content: string }> = {}
+  for (let i = 0; i < evts.length; i++) {
+    const e = evts[i]
     if (e.event_type === 'tool_call_start') {
-      const tool = e.detail?.tool || 'unknown'
-      // ask_user 永远不会触发 tool_call_result，路由层直接跳 human_input
-      // 提前标记为"等待输入"，避免右侧面板一直显示"执行中"
-      const isAskUser = tool === 'ask_user'
-      list.push({
-        name: tool,
-        status: isAskUser ? 'waiting' : 'running',
-        statusLabel: isAskUser ? '等待输入' : '执行中',
-      })
-    } else if (e.event_type === 'tool_call_result') {
-      const r = [...list].reverse().find(t => t.status === 'running')
-      if (r) { r.status = 'success'; r.statusLabel = '完成'; r.duration = e.detail?.duration_ms }
-    } else if (e.event_type === 'tool_call_error') {
-      const r = [...list].reverse().find(t => t.status === 'running')
-      if (r) { r.status = 'error'; r.statusLabel = '失败'; r.error = e.detail?.error }
+      const tool = e.detail?.tool || ''
+      const args = e.detail?.arguments || {}
+      if (tool === 'update_artifact' && args.artifact_type) {
+        pendingArtifacts[i] = { type: args.artifact_type, content: args.content || '' }
+      } else if (tool === 'generate_final_prompt') {
+        pendingArtifacts[i] = { type: 'final_prompt', content: '' }
+      }
+    }
+    // 匹配 tool_call_result：按顺序找最近的未匹配 start
+    if (e.event_type === 'tool_call_result') {
+      const tool = e.detail?.tool || ''
+      // 找到最近的一个匹配的同名工具 start 事件
+      const startIndices = Object.keys(pendingArtifacts).map(Number).filter(idx => idx < i).sort((a, b) => b - a)
+      for (const idx of startIndices) {
+        const pending = pendingArtifacts[idx]
+        if (!pending) continue
+        // 匹配条件：同名工具
+        const isMatch = (tool === 'update_artifact' && pending.type !== 'final_prompt') ||
+                        (tool === 'generate_final_prompt' && pending.type === 'final_prompt')
+        if (isMatch) {
+          const preview = e.detail?.result_preview || ''
+          let charCount = pending.content.length
+          // generate_final_prompt 没有 arguments.content，从 result_preview 解析字符数
+          if (pending.type === 'final_prompt') {
+            const m = preview.match(/(\d+)\s*字符/)
+            charCount = m ? parseInt(m[1]) : 0
+          }
+          artifactMap[pending.type] = { content: pending.content, charCount }
+          delete pendingArtifacts[idx]
+          break
+        }
+      }
     }
   }
-  return list
+
+  const defs = [
+    { type: 'requirements', label: '需求分析' },
+    { type: 'architecture', label: '架构设计' },
+    { type: 'final_prompt', label: '最终 Prompt' },
+  ]
+  return defs.map(d => ({
+    type: d.type,
+    label: d.label,
+    generated: !!artifactMap[d.type],
+    charCount: artifactMap[d.type]?.charCount || 0,
+    content: artifactMap[d.type]?.content || '',
+  }))
+})
+
+const artifactList = computed(() => allArtifacts.value.filter(a => a.generated))
+
+function selectArtifact(type: string) {
+  selectedArtifact.value = selectedArtifact.value === type ? '' : type
+}
+
+const selectedArtifactData = computed(() => {
+  if (!selectedArtifact.value) return null
+  const art = allArtifacts.value.find(a => a.type === selectedArtifact.value)
+  if (!art || !art.generated) return null
+  return { label: art.label, content: art.content }
 })
 
 const isGenerating = computed(() => projectStore.isGenerating)
@@ -408,9 +551,9 @@ const inputPlaceholder = computed(() => {
   return '描述你的项目需求...'
 })
 
-// 工具有新调用时自动展开右侧面板
-watch(() => toolCallList.value.length, (n, old) => {
-  if (n > (old || 0)) rightPanel.value = 'tools'
+// 有新产物生成时自动展开右侧面板
+watch(() => artifactList.value.length, (n, old) => {
+  if (n > (old || 0)) rightPanel.value = 'artifacts'
 })
 
 // Auto scroll
@@ -437,12 +580,12 @@ watch(() => projectStore.chatHistory.length, () => {
 })
 
 // Methods
-function togglePanel(panel: 'tools') {
+function togglePanel(panel: 'artifacts') {
   rightPanel.value = rightPanel.value === panel ? '' : panel
 }
 
-function toggleThinking(idx: number) {
-  expandedThinking.value.has(idx) ? expandedThinking.value.delete(idx) : expandedThinking.value.add(idx)
+function toggleThinking(id: string) {
+  expandedThinking.value.has(id) ? expandedThinking.value.delete(id) : expandedThinking.value.add(id)
 }
 
 function useExample(text: string) {
@@ -496,9 +639,26 @@ watch(() => projectStore.agentStartedAt, (newStart) => {
 watch(() => projectStore.completionStatus, (st) => {
   if (st === 'success' || st === 'error') isAskSubmitting.value = false
 })
+// ask_user 激活时自动清空输入框 + 滚到底
+watch(askUserActive, async (active) => {
+  if (active) {
+    askUserInput.value = ''
+    await nextTick()
+    // ★ B29 修复：删除 askUserInputRef.value?.focus()（askUserInputRef 是死 ref，模板未绑定）
+    if (messagesContainer.value) {
+      messagesContainer.value.scrollTop = messagesContainer.value.scrollHeight
+    }
+  }
+})
 
 async function handleAskUserSubmit(answer: string) {
-  const msg = answer.trim()
+  // 兼容旧版 AskUserPanel 组件（如果未来有别的组件调用本 handler）
+  if (answer && !askUserInput.value) askUserInput.value = answer
+  return submitAskUser()
+}
+
+async function submitAskUser() {
+  const msg = askUserInput.value.trim()
   if (!msg || !projectStore.currentProjectId) return
   if (isAskSubmitting.value) return
 
@@ -522,6 +682,9 @@ async function handleAskUserSubmit(answer: string) {
     projectStore.addUserMessage(msg)
   }
 
+  // 清空 askUserInput，避免下一次还残留
+  askUserInput.value = ''
+
   try {
     await sendMessage(projectStore.currentProjectId, msg)
   } catch (e) {
@@ -530,9 +693,17 @@ async function handleAskUserSubmit(answer: string) {
   }
 }
 
+// ★ B29 修复：删除 handleAskUserKeydown（模板中未使用，是死代码）
+
 async function handleSend() {
   const msg = inputMessage.value.trim()
   if (!msg) return
+  // ★ 等待用户输入时：走 ask_user 通道（带 isAskSubmitting 锁 + 防重）
+  if (projectStore.isWaitingUser) {
+    askUserInput.value = inputMessage.value
+    inputMessage.value = ''
+    return submitAskUser()
+  }
   if (isGenerating.value && !isPaused.value) return
   inputMessage.value = ''
 
@@ -593,6 +764,74 @@ function handleKeydown(e: KeyboardEvent) {
     e.preventDefault()
     handleSend()
   }
+}
+
+// ====== 「生成最终 Prompt」前端按钮触发 ======
+// 显示条件：项目存在 + 已有至少 1 个 artifact（requirements/architecture）+ 还没生成 final_prompt
+const generatingFinal = ref(false)
+// 从最新一条 AI 消息的工具调用 events 推断 artifacts 状态（简化版：直接读 projectStore）
+const canGenerateFinal = computed(() => {
+  if (!projectStore.currentProjectId) return false
+  if (isGenerating.value || generatingFinal.value) return false
+  // 找当前 session 的最新信息：artifacts 列表需要从 backend 拿
+  // 这里用 events 兜底：看到 update_artifact 成功过 + 没有 generate_final_prompt 完成
+  const evts = projectStore.events
+  const hasArtifact = evts.some(e =>
+    e.event_type === 'tool_call_result' &&
+    e.detail?.tool === 'update_artifact' &&
+    !e.detail?.error
+  )
+  const hasFinal = evts.some(e =>
+    e.event_type === 'tool_call_result' &&
+    e.detail?.tool === 'generate_final_prompt' &&
+    !e.detail?.error
+  )
+  return hasArtifact && !hasFinal
+})
+
+async function handleGenerateFinal() {
+  if (!projectStore.currentProjectId || generatingFinal.value) return
+  generatingFinal.value = true
+  // 用 sendMessage 走标准通道：把「请生成最终 Prompt」当作用户消息发出
+  // LLM 看到 system prompt 里 "用户**显式说**'生成最终 Prompt'时才调" 的规则
+  // → 自主调用 generate_final_prompt 工具
+  // addUserMessage 先在 store 里塞一条记录（避免回包重复）
+  const triggerMsg = '请生成最终 Prompt'
+  const dup = projectStore.chatHistory.find(
+    m => m.role === 'user' && m.content === triggerMsg
+  )
+  if (!dup) {
+    projectStore.addUserMessage(triggerMsg)
+  }
+  // 立即把会话标为 generating
+  const s = projectStore.sessions[projectStore.currentProjectId]
+  if (s) {
+    s.isGenerating = true
+    s.agentStartedAt = Date.now()
+  }
+  try {
+    await sendMessage(projectStore.currentProjectId, triggerMsg)
+  } catch (e) {
+    console.error('Failed to trigger generate_final_prompt:', e)
+    ElMessage.error('触发生成最终 Prompt 失败')
+    generatingFinal.value = false
+    if (s) {
+      s.isGenerating = false
+      s.agentStartedAt = 0
+    }
+  }
+}
+// agent 重新开始活动时，复位 generatingFinal
+watch(() => projectStore.agentStartedAt, (newStart) => {
+  if (newStart > 0) generatingFinal.value = false
+})
+
+/** 点击建议按钮：直接把建议文本当成新消息发送 */
+async function handleSuggestionClick(suggestion: string) {
+  if (!suggestion || isGenerating.value) return
+  // 复用 handleSend 的逻辑：把建议写到 inputMessage，再走正常发送
+  inputMessage.value = suggestion
+  await handleSend()
 }
 
 async function handleInterrupt() {
@@ -689,6 +928,11 @@ watch(() => route.params.id, async (newId) => {
 })
 
 onUnmounted(() => {
+  // ★ B27 修复：清理 saveChatTimer，避免卸载后 300ms 内仍执行 saveChatHistory 访问已切走的 store
+  if (saveChatTimer) {
+    clearTimeout(saveChatTimer)
+    saveChatTimer = null
+  }
   // 组件卸载时只暂停当前 SSE（会话状态保留在 store 中）
   stopSSE()
 })
@@ -773,6 +1017,8 @@ onUnmounted(() => {
 @keyframes waiting-pulse { 0%, 100% { opacity: 0.6; } 50% { opacity: 1; } }
 .waiting-label { font-size: var(--text-sm); color: var(--color-warning); font-weight: 500; }
 .tool-executing { display: flex; align-items: center; gap: var(--space-3); font-size: var(--text-sm); color: var(--color-text-secondary); }
+/* ★ 重复调用警告：检测到 generate_final_prompt / update_artifact 短时间内被反复调用时显示 */
+.repeat-call-warn { display: inline-flex; align-items: center; gap: 4px; font-size: var(--text-xs); padding: 1px 8px; background: rgba(245, 158, 11, 0.12); color: var(--color-warning); border: 1px solid rgba(245, 158, 11, 0.3); border-radius: var(--radius-full); font-weight: 500; }
 .tool-spinner { width: 16px; height: 16px; border: 2px solid var(--color-border); border-top-color: var(--color-accent); border-radius: 50%; animation: spin 0.8s linear infinite; }
 .system-message { justify-content: center; }
 .system-bubble { display: inline-flex; align-items: flex-start; gap: var(--space-2); padding: var(--space-2) var(--space-3); background: var(--color-surface-hover); border-radius: var(--radius-md); font-size: var(--text-xs); color: var(--color-text-tertiary); max-width: 90%; }
@@ -832,5 +1078,241 @@ onUnmounted(() => {
   .welcome-examples { flex-direction: column; align-items: center; }
   .input-area { padding: var(--space-3); }
   .right-panel { width: 100%; position: absolute; right: 0; top: 0; bottom: 0; z-index: 10; }
+}
+
+/* === 继续对话建议 chips === */
+.suggestion-chips {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px dashed rgba(99, 113, 137, 0.25);
+}
+.suggestion-chips-label {
+  font-size: 12px;
+  color: var(--el-text-color-secondary, #909399);
+  margin-bottom: 8px;
+  letter-spacing: 0.3px;
+}
+.suggestion-chips-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.suggestion-chip {
+  background: rgba(64, 158, 255, 0.08);
+  color: var(--el-color-primary, #409eff);
+  border: 1px solid rgba(64, 158, 255, 0.35);
+  border-radius: 16px;
+  padding: 6px 14px;
+  font-size: 13px;
+  line-height: 1.4;
+  cursor: pointer;
+  transition: all 0.18s ease;
+  max-width: 100%;
+  text-align: left;
+  white-space: normal;
+}
+.suggestion-chip:hover:not(:disabled) {
+  background: rgba(64, 158, 255, 0.18);
+  border-color: var(--el-color-primary, #409eff);
+  transform: translateY(-1px);
+  box-shadow: 0 2px 6px rgba(64, 158, 255, 0.18);
+}
+.suggestion-chip:active:not(:disabled) {
+  transform: translateY(0);
+}
+.suggestion-chip:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* === Ask User 内联面板（自由文本输入，无选项按钮） === */
+.ask-user-bubble {
+  background: rgba(99, 113, 137, 0.06);
+  border: 1px solid rgba(99, 113, 137, 0.2);
+  border-radius: 12px;
+  padding: 12px 14px;
+  min-width: 360px;
+  max-width: 640px;
+}
+.ask-user-intro {
+  font-size: 14px;
+  line-height: 1.6;
+  color: var(--color-text, #e5e7eb);
+  margin-bottom: 10px;
+}
+.ask-user-intro :deep(p:last-child) { margin-bottom: 0; }
+.ask-user-textarea {
+  width: 100%;
+  background: transparent;
+  border: 1px solid rgba(99, 113, 137, 0.35);
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 14px;
+  line-height: 1.5;
+  resize: vertical;
+  min-height: 56px;
+  color: inherit;
+  font-family: inherit;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.ask-user-textarea:focus {
+  outline: none;
+  border-color: var(--el-color-primary, #409eff);
+  background: rgba(64, 158, 255, 0.05);
+}
+.ask-user-textarea::placeholder {
+  color: var(--el-text-color-placeholder, #909399);
+}
+.ask-user-textarea:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+.ask-user-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 8px;
+  gap: 12px;
+}
+.ask-user-hint {
+  font-size: 12px;
+  color: var(--el-text-color-secondary, #909399);
+  letter-spacing: 0.2px;
+}
+.ask-user-submit {
+  background: var(--el-color-primary, #409eff);
+  color: #fff;
+  border: none;
+  border-radius: 6px;
+  padding: 6px 14px;
+  font-size: 13px;
+  cursor: pointer;
+  transition: opacity 0.15s ease, transform 0.1s ease;
+  flex-shrink: 0;
+}
+.ask-user-submit:hover:not(:disabled) {
+  opacity: 0.9;
+}
+.ask-user-submit:active:not(:disabled) {
+  transform: scale(0.97);
+}
+.ask-user-submit:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* === Header 区「生成最终 Prompt」按钮 === */
+.header-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: var(--el-color-primary, #409eff);
+  color: #fff;
+  border: none;
+  border-radius: 6px;
+  padding: 6px 12px;
+  font-size: 13px;
+  cursor: pointer;
+  transition: opacity 0.15s ease;
+  margin-right: 8px;
+}
+.header-action-btn:hover:not(:disabled) {
+  opacity: 0.88;
+}
+.header-action-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* === 产物面板（Artifacts Panel） === */
+.artifact-section {
+  margin-bottom: var(--space-3);
+}
+.artifact-section-label {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--color-text-tertiary);
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  padding: 0 var(--space-2) var(--space-2);
+}
+.artifact-item {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md);
+  cursor: pointer;
+  transition: all 0.15s ease;
+  font-size: var(--text-sm);
+  color: var(--color-text-secondary);
+}
+.artifact-item:hover {
+  background: var(--color-surface-hover);
+}
+.artifact-item.active {
+  background: var(--color-accent-subtle);
+  color: var(--color-accent);
+}
+.artifact-item.generated .artifact-name {
+  color: var(--color-text-primary);
+  font-weight: var(--weight-medium);
+}
+.artifact-item:not(.generated) {
+  opacity: 0.5;
+  cursor: default;
+}
+.artifact-icon {
+  flex-shrink: 0;
+  color: var(--color-text-tertiary);
+}
+.artifact-item.generated .artifact-icon {
+  color: var(--color-accent);
+}
+.artifact-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.artifact-meta {
+  flex-shrink: 0;
+  font-size: var(--text-xs);
+  color: var(--color-text-tertiary);
+  font-family: var(--font-mono, monospace);
+}
+.artifact-pending {
+  flex-shrink: 0;
+  font-size: var(--text-xs);
+  color: var(--color-text-tertiary);
+  font-style: italic;
+}
+.artifact-preview {
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  margin-top: var(--space-3);
+}
+.artifact-preview-header {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  background: var(--color-bg-primary);
+  border-bottom: 1px solid var(--color-border);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+  color: var(--color-text-secondary);
+}
+.artifact-preview-body {
+  padding: var(--space-3);
+  max-height: 400px;
+  overflow-y: auto;
+  font-size: var(--text-sm);
+  line-height: var(--leading-relaxed);
 }
 </style>

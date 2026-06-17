@@ -1,9 +1,16 @@
 <template>
   <div class="app-layout">
+    <!-- Mobile Overlay：点击关闭侧边栏 -->
+    <div
+      v-if="sidebarOpen"
+      class="sidebar-overlay"
+      @click="sidebarOpen = false"
+    />
+
     <!-- Sidebar -->
-    <aside class="sidebar" :class="{ collapsed: sidebarCollapsed }">
+    <aside class="sidebar" :class="{ collapsed: sidebarCollapsed, open: sidebarOpen }">
       <!-- Logo -->
-      <div class="sidebar-logo" @click="router.push('/')">
+      <div class="sidebar-logo" @click="goHome">
         <div class="logo-icon">
           <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
             <path d="M12 2L2 7L12 12L22 7L12 2Z" fill="url(#gradient)" />
@@ -30,6 +37,7 @@
           :to="item.path"
           class="nav-item"
           :class="{ active: isActive(item.path) }"
+          @click="closeMobileSidebar"
         >
           <el-icon :size="20"><component :is="item.icon" /></el-icon>
           <transition name="fade">
@@ -40,7 +48,7 @@
 
       <!-- Bottom Actions -->
       <div class="sidebar-footer">
-        <div class="nav-item user-info" @click="router.push('/models')">
+        <div class="nav-item user-info" @click="goModels">
           <el-icon :size="20"><Setting /></el-icon>
           <transition name="fade">
             <span v-if="!sidebarCollapsed" class="nav-label">{{ auth.user?.username || '设置' }}</span>
@@ -54,7 +62,7 @@
         </div>
       </div>
 
-      <!-- Collapse Toggle -->
+      <!-- Collapse Toggle（桌面端） -->
       <button class="sidebar-toggle" @click="sidebarCollapsed = !sidebarCollapsed">
         <el-icon :size="16">
           <Fold v-if="!sidebarCollapsed" />
@@ -65,6 +73,13 @@
 
     <!-- Main Content -->
     <main class="main-content">
+      <!-- Mobile Topbar：含汉堡按钮 -->
+      <div class="mobile-topbar">
+        <button class="hamburger" @click="sidebarOpen = !sidebarOpen" aria-label="切换菜单">
+          <el-icon :size="22"><Expand /></el-icon>
+        </button>
+        <span class="mobile-topbar-title">FullStack AI</span>
+      </div>
       <router-view v-slot="{ Component }">
         <transition name="page" mode="out-in">
           <component :is="Component" />
@@ -75,7 +90,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref } from 'vue'
+import { ref, watch } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 
@@ -83,6 +98,8 @@ const router = useRouter()
 const route = useRoute()
 const auth = useAuthStore()
 const sidebarCollapsed = ref(false)
+// ★ B11 修复：移动端侧边栏开合状态（桌面端始终可见，不依赖此值）
+const sidebarOpen = ref(false)
 
 const navItems = [
   { path: '/', label: '项目', icon: 'Folder' },
@@ -96,10 +113,30 @@ function isActive(path: string) {
   return route.path.startsWith(path)
 }
 
+// ★ B11 修复：移动端点击导航项后关闭侧边栏
+function closeMobileSidebar() {
+  sidebarOpen.value = false
+}
+
+function goHome() {
+  router.push('/')
+  closeMobileSidebar()
+}
+
+function goModels() {
+  router.push('/models')
+  closeMobileSidebar()
+}
+
 function handleLogout() {
   auth.logout()
   router.push('/login')
 }
+
+// ★ B11 修复：路由切换时关闭移动端侧边栏（如点 logo、浏览器前进/后退）
+watch(() => route.path, () => {
+  sidebarOpen.value = false
+})
 </script>
 
 <style scoped>
@@ -247,6 +284,43 @@ function handleLogout() {
   background: var(--color-bg-primary);
 }
 
+/* === Mobile Topbar === */
+.mobile-topbar {
+  display: none; /* 默认隐藏，768px 以下显示 */
+}
+
+.hamburger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  border: none;
+  background: transparent;
+  color: var(--color-text-primary);
+  cursor: pointer;
+  border-radius: var(--radius-md);
+  transition: background var(--transition-fast);
+}
+
+.hamburger:hover {
+  background: var(--color-surface-hover);
+}
+
+.mobile-topbar-title {
+  font-size: var(--text-lg);
+  font-weight: var(--weight-bold);
+  background: var(--gradient-accent);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  background-clip: text;
+}
+
+/* === Mobile Sidebar Overlay === */
+.sidebar-overlay {
+  display: none; /* 默认隐藏，768px 以下显示 */
+}
+
 /* === Transitions === */
 .fade-enter-active,
 .fade-leave-active {
@@ -278,6 +352,7 @@ function handleLogout() {
 
 /* === Responsive === */
 @media (max-width: 768px) {
+  /* 移动端侧边栏变为抽屉：默认隐藏，.open 时滑入 */
   .sidebar {
     position: fixed;
     left: 0;
@@ -288,12 +363,46 @@ function handleLogout() {
     transition: transform var(--transition-base);
   }
 
+  /* ★ B11 修复：模板现在会切换 .open 类，移动端可以正常打开侧边栏 */
   .sidebar.open {
     transform: translateX(0);
   }
 
+  /* 移动端始终展开宽度（没有折叠态），由抽屉模式控制可见性 */
+  .sidebar.collapsed {
+    width: var(--sidebar-width);
+  }
+
   .sidebar-toggle {
     display: none;
+  }
+
+  /* 遮罩层：移动端可见 */
+  .sidebar-overlay {
+    display: block;
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.5);
+    z-index: calc(var(--z-modal) - 1);
+    animation: fade-in var(--transition-fast);
+  }
+
+  @keyframes fade-in {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+
+  /* 顶部栏：含汉堡按钮 */
+  .mobile-topbar {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    padding: var(--space-3) var(--space-4);
+    background: var(--color-bg-secondary);
+    border-bottom: 1px solid var(--color-border);
+    position: sticky;
+    top: 0;
+    z-index: var(--z-sticky);
   }
 }
 </style>

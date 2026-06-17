@@ -63,8 +63,8 @@
         </button>
       </div>
 
-      <!-- Custom text input -->
-      <div class="ask-custom-input" v-if="isCustomActive">
+      <!-- Custom text input (only when user clicks "自定义" button) -->
+      <div class="ask-custom-input" v-if="isCustomActive && currentQuestion.options.length">
         <input
           ref="customInputRef"
           v-model="customTexts[currentStep]"
@@ -75,11 +75,13 @@
         />
       </div>
 
-      <!-- No options fallback -->
-      <div class="ask-custom-input" v-if="!currentQuestion.options.length">
+      <!-- No-options fallback: 整个问题没有 ABCD 选项时，直接显示一个 input -->
+      <div class="ask-custom-input" v-else-if="!currentQuestion.options.length">
         <input
+          ref="customInputRef"
           v-model="customTexts[currentStep]"
           class="ask-text-field"
+          :disabled="disabled"
           placeholder="请输入你的回答，按 Enter 确认"
           @keydown.enter.stop="confirmCustom"
         />
@@ -97,72 +99,53 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, nextTick } from 'vue'
+import { ref, computed, nextTick, watch } from 'vue'
 import { ChatDotRound, Edit } from '@element-plus/icons-vue'
 
 interface ParsedOption { label: string; text: string }
 interface ParsedQuestion { number: number; text: string; options: ParsedOption[] }
+interface QuestionInput { question: string; options?: Array<{ label: string; text: string }> }
 
-const props = defineProps<{ questionText: string; disabled?: boolean }>()
+const props = defineProps<{
+  /** 结构化问题数据（优先使用，来自 SSE event.detail.questions） */
+  questionsData?: QuestionInput[]
+  /** 纯文本问题（向后兼容，仅当 questionsData 为空时使用） */
+  questionText?: string
+  disabled?: boolean
+}>()
 const emit = defineEmits<{ (e: 'submit', answer: string): void }>()
 
 const currentStep = ref(0)
-const answers = ref<Record<number, string>>({})       // option label answers
-const customTexts = ref<Record<number, string>>({})    // custom text answers
+const answers = ref<Record<number, string>>({})
+const customTexts = ref<Record<number, string>>({})
 const customInputRef = ref<HTMLInputElement | null>(null)
 
+// 当问题数据变化时重置状态
+watch(
+  () => [props.questionsData, props.questionText],
+  () => {
+    currentStep.value = 0
+    answers.value = {}
+    customTexts.value = {}
+  }
+)
+
 const parsedQuestions = computed<ParsedQuestion[]>(() => {
-  const text = props.questionText.trim()
+  // ★ 优先使用结构化数据（新格式）
+  if (props.questionsData && props.questionsData.length > 0) {
+    return props.questionsData.map((q, i) => ({
+      number: i + 1,
+      text: q.question,
+      options: (q.options || [])
+        .filter(o => o && o.label)
+        .map(o => ({ label: o.label, text: o.text || '' })),
+    }))
+  }
+
+  // ★ 向后兼容：纯文本（无选项，自由输入）
+  const text = (props.questionText || '').trim()
   if (!text) return []
-
-  const numberPattern = /(?:^|\n)\s*(\d+)\s*[.、．．)\uff09]\s*/
-  const parts = text.split(numberPattern).filter(Boolean)
-  const questions: ParsedQuestion[] = []
-  let i = 0
-
-  if (parts.length > 0 && !/^\d+$/.test(parts[0])) i = 1
-
-  while (i + 1 < parts.length) {
-    const num = parseInt(parts[i])
-    const content = (parts[i + 1] || '').trim()
-    i += 2
-
-    const options: ParsedOption[] = []
-    const optPattern = /([A-Z])\s*[.、．．)\uff09:：]\s*([^\n]*)/g
-    let m
-    while ((m = optPattern.exec(content)) !== null) {
-      options.push({ label: m[1], text: m[2].trim() })
-    }
-
-    let qText = content
-    if (options.length) {
-      const firstOptIdx = content.search(/[A-Z]\s*[.、．．)\uff09:：]/)
-      qText = firstOptIdx > 0 ? content.substring(0, firstOptIdx).trim() : content.split('\n')[0]?.trim() || content
-    }
-    qText = qText.replace(/[：:？?]\s*$/, '').trim()
-    questions.push({ number: num, text: qText, options })
-  }
-
-  if (!questions.length && text) {
-    // 整段没有 A/B/C 格式选项时，检测是否是"确认类"问题，
-    // 自动给一个 A. 确认 / B. 调整 / C. 补充说明 的默认选项面板
-    const cleaned = text.replace(/[：:？?]\s*$/, '').trim()
-    const confirmPattern = /确认|是否OK|是否ok|是否同意|是否可以|接受吗|可以吗|需要修改|可以开始|开始执行|确认无误|ok 吗|OK 吗/i
-    if (confirmPattern.test(cleaned)) {
-      questions.push({
-        number: 1,
-        text: cleaned,
-        options: [
-          { label: 'A', text: '确认，继续' },
-          { label: 'B', text: '需要调整（说明）' },
-        ],
-      })
-    } else {
-      questions.push({ number: 1, text: cleaned, options: [] })
-    }
-  }
-
-  return questions
+  return [{ number: 1, text, options: [] }]
 })
 
 const total = computed(() => parsedQuestions.value.length)
@@ -174,7 +157,8 @@ const isCustomSelected = computed(() => {
 })
 
 const isCustomActive = computed(() => {
-  return isCustomSelected.value || (!answers.value[currentStep.value] && !currentQuestion.value?.options.length)
+  if (!currentQuestion.value?.options.length) return false
+  return isCustomSelected.value
 })
 
 function isAnswered(qi: number): boolean {

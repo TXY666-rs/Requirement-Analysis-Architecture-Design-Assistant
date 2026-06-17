@@ -1,55 +1,22 @@
-"""Agent 工具定义 — 对话式 ReAct 架构（v3）
-
-设计理念：仿照 Codex/Claude Code，认知过程（需求分析/架构设计）由 Agent 在对话流里
-自然输出，工具只承担「固化动作」：保存结论、检索知识、向用户提问、收尾生成最终 Prompt。
-
-工具清单：
-- save_artifact(artifact_type, content)  把阶段性结论固化到 state.artifacts
-- search_knowledge(query)                检索知识库 + 用户上传文档
-- ask_user(question)                     在关键决策点停下来问用户
-- finalize_prompt()                      整合 artifacts 生成最终项目 Prompt 并落盘
+"""Agent 工具定义 — 对话式 ReAct
 """
 from __future__ import annotations
 import structlog
 from langchain_core.tools import tool
 from langchain_core.runnables import RunnableConfig
+from pathlib import Path
+
+from src.core.stages import ARTIFACT_LABELS, STAGE_ORDER
+from src.config import settings
 
 logger = structlog.get_logger()
 
-# artifacts 的合法类型（也用于前端友好显示）
-ARTIFACT_LABELS = {
-    "requirements": "需求分析",
-    "architecture": "架构设计",
-    "final_prompt": "项目 Prompt",
-}
 
-
-@tool
-async def save_artifact(artifact_type: str, content: str, config: RunnableConfig) -> str:
-    """保存阶段性产出结论（需求文档/架构方案）。当你完成需求分析或架构设计时调用。
-
-    Args:
-        artifact_type: 产出类型，必须是 "requirements"（需求分析）或 "architecture"（架构设计）
-        content: 完整的 Markdown 文本内容
-    """
-    state = config["configurable"]["state"]
-
-    if artifact_type not in ("requirements", "architecture"):
-        return f"错误：artifact_type 必须是 'requirements' 或 'architecture'，收到 '{artifact_type}'"
-
-    # 直接写入 state.artifacts（LangGraph 会合并返回的 dict）
-    artifacts = dict(state.artifacts or {})
-    artifacts[artifact_type] = content
-
-    label = ARTIFACT_LABELS.get(artifact_type, artifact_type)
-    logger.info("保存阶段性产出", artifact_type=artifact_type, length=len(content))
-
-    return f"已保存【{label}】（{len(content)} 字符）。该结论已记录，后续无需重复分析。"
-
+# ====== 工具：检索知识 ======
 
 @tool
 async def search_knowledge(query: str, config: RunnableConfig) -> str:
-    """从知识库检索相关信息（架构模式、最佳实践、技术文档）或用户上传的文档。需要参考技术方案时使用。
+    """从知识库检索架构模式、最佳实践、技术文档，或搜索用户上传的参考文档。
 
     Args:
         query: 检索关键词或问题
@@ -60,18 +27,24 @@ async def search_knowledge(query: str, config: RunnableConfig) -> str:
     search_query = query or state.user_requirement
 
     # 1. 搜索知识库
-    kb_results = await rag_engine.retrieve(search_query, agent_type="general", top_k=5, rerank_top_n=3)
-
-    # 2. 搜索用户上传的文档
+    try:
+        kb_results = await rag_engine.retrieve(search_query, agent_type="general", top_k=5, rerank_top_n=3)
+    except Exception as e:
+        logger.warning("知识库检索失败", error=str(e))
+        kb_results = []
     user_doc_results = []
     try:
+        import asyncio
         from src.core.doc_vectorizer import search_user_docs
-        user_doc_results = search_user_docs(search_query, project_id=state.project_id, top_k=5)
-    except Exception:
-        pass
+        user_doc_results = await asyncio.to_thread(
+            search_user_docs, search_query, project_id=state.project_id, top_k=5
+        )
+    except Exception as e:
+        # ★ B24 修复：不再静默吞掉异常，至少记录日志便于排查
+        logger.warning("用户文档检索失败", project_id=state.project_id, error=str(e))
 
     if not kb_results and not user_doc_results:
-        return "未找到相关知识"
+        return "未找到相关知识。"
 
     formatted = []
     if user_doc_results:
@@ -86,32 +59,187 @@ async def search_knowledge(query: str, config: RunnableConfig) -> str:
     return "\n\n".join(formatted)
 
 
-@tool
-async def ask_user(question: str, config: RunnableConfig) -> str:
-    """向用户提问或请求确认。当需求不明确、需要用户做选择、或需要确认方案时使用。
+# ====== 工具：主动询问用户 ======
 
-    注意：用户回答后，必须接受答案并直接推进到工作流的下一步。不要重复提问或追问已回答的问题。
+@tool
+async def ask_user(
+    questions: list[dict],
+    config: RunnableConfig,
+) -> str:
+    """向用户提问或请求确认。传入结构化的问题列表，前端会渲染为可点击的选项卡片。
+    Args:
+        questions: 问题列表，每个元素格式为：
+                   {
+                     "question": "问题文本",
+                     "options": [
+                       {"label": "A", "text": "选项1描述"},
+                       {"label": "B", "text": "选项2描述"},
+                       {"label": "C", "text": "选项3描述"}
+                     ]
+                   }
+                   - question: 问题正文，必填
+                   - options: 选项列表，每项包含 label（A/B/C/D）和 text（选项描述）
+                   - 支持单个问题或多个问题（列表多个元素）
+                   - 推荐一次问完所有需要澄清的问题
+
+                   示例（单问题）：
+                   [{"question": "技术栈偏好？", "options": [
+                     {"label": "A", "text": "FastAPI + Vue"},
+                     {"label": "B", "text": "Spring Boot + React"}
+                   ]}]
+
+                   示例（多问题）：
+                   [
+                     {"question": "项目类型？", "options": [
+                       {"label": "A", "text": "Web 应用"},
+                       {"label": "B", "text": "移动端 App"},
+                       {"label": "C", "text": "桌面应用"}
+                     ]},
+                     {"question": "数据库选型？", "options": [
+                       {"label": "A", "text": "PostgreSQL"},
+                       {"label": "B", "text": "MySQL"},
+                       {"label": "C", "text": "MongoDB"}
+                     ]}
+                   ]
+    """
+    if not questions:
+        return "错误：ask_user 的 questions 参数不能为空。请重新调用并传入完整的问题列表。"
+    valid_count = 0
+    for q in questions:
+        if isinstance(q, dict) and q.get("question"):
+            valid_count += 1
+
+    if valid_count == 0:
+        return "错误：questions 列表中没有有效的问题。每个问题必须包含 question 字段。"
+
+    return f"已向用户提出 {valid_count} 个问题。等待用户回复。"
+
+
+# ====== 工具：导出 Markdown 文件 ======
+
+@tool
+async def export_markdown(
+    artifact_types: list[str],
+    filename: str,
+    config: RunnableConfig,
+) -> str:
+    """把已生成的 artifacts 导出为 .md 文件，供用户下载。
 
     Args:
-        question: 要问用户的问题（**必填**，不能为空，必须包含完整的、具体的问题内容）
+        artifact_types: 要导出的 artifact 类型列表，例如 ["requirements", "architecture"]
+        filename: 导出的文件名（不含扩展名），例如 "需求分析" 或 "完整方案"
     """
-    if not question or not question.strip():
-        return "错误：ask_user 的 question 参数不能为空。请重新调用并传入完整的、具体的问题内容。"
+    state = config["configurable"]["state"]
+    artifacts = state.artifacts or {}
 
-    # ask_user 工具本身的实现很轻量。
-    # 真正的"人机协作"机制由 route_after_agent 识别 ask_user 工具调用
-    # 后路由到 human_input 节点（interrupt_before=["human_input"] 暂停），
-    # 用户的回答通过 generation_service.send_message → aupdate_state + astream(None) 喂回来。
-    #
-    # 这个函数返回的字符串会作为 ToolMessage 喂给 LLM，提示它"用户已答"。
-    return f"已向用户提出问题：{question.strip()[:200]}。等待用户回复。"
+    # 校验 artifact_types
+    invalid = [t for t in artifact_types if t not in STAGE_ORDER]
+    if invalid:
+        return f"错误：未知的 artifact 类型 {invalid}，可选 {STAGE_ORDER}"
 
+    # 收集内容
+    sections = []
+    for atype in artifact_types:
+        content = artifacts.get(atype, "")
+        if not content:
+            continue
+        label = ARTIFACT_LABELS.get(atype, atype)
+        sections.append(f"# {label}\n\n{content}")
+
+    if not sections:
+        return "错误：所选 artifact 都没有内容，请先生成对应分析。"
+
+    # ★ 特殊处理：同时导出 requirements + architecture 时自动生成 final_prompt 章节
+    if set(artifact_types) >= {"requirements", "architecture"} and "final_prompt" not in artifact_types:
+        from src.core.llm_router import get_llm
+        try:
+            llm = await get_llm("general", user_id=state.user_id)
+            integration_prompt = f"""你是 Prompt 工程专家。请把下面的需求和架构整合为**一段连贯的项目 Prompt**，
+这段 Prompt 将被直接喂给 Codex / Claude Code 等代码生成 Agent 来生成整个可运行项目。
+要求：
+1. 输出完整 Markdown
+2. 以"你是一个全栈开发专家，请根据以下规格开发一个完整项目"开头
+3. 包含：项目概述、技术栈、核心功能、数据模型、API 设计、目录结构、开发步骤、关键约束
+4. 语言清晰可执行，保留原始决策和细节
+
+## 需求分析
+{artifacts.get("requirements", "")}
+
+## 架构设计
+{artifacts.get("architecture", "")}
+
+请输出整合后的单一项目 Prompt。"""
+            response = await llm.ainvoke(integration_prompt)
+            final_prompt = response.content
+            # 顺手存到 state.artifacts（保持兼容）
+            artifacts["final_prompt"] = final_prompt
+            sections.append(f"# 项目 Prompt（整合版）\n\n{final_prompt}")
+            logger.info("导出时自动整合 final_prompt", project_id=state.project_id, length=len(final_prompt))
+        except Exception as e:
+            logger.warning("自动整合 final_prompt 失败，跳过该章节", error=str(e))
+
+    # 写入文件
+    output_dir = Path(settings.OUTPUT_DIR) / state.project_id / "exports"
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    # 清理文件名
+    safe_filename = "".join(c for c in filename if c.isalnum() or c in ("-", "_", " ")).strip() or "export"
+    file_path = output_dir / f"{safe_filename}.md"
+    file_path.write_text("\n\n---\n\n".join(sections), encoding="utf-8")
+
+    # 返回下载 URL（前端可直接用）
+    relative_path = file_path.relative_to(Path(settings.OUTPUT_DIR))
+    download_url = f"/api/v2/projects/{state.project_id}/download-file?path={relative_path.as_posix()}"
+
+    return (
+        f"已导出到 {file_path}\n"
+        f"包含章节：{', '.join(ARTIFACT_LABELS.get(t, t) for t in artifact_types if artifacts.get(t))}\n"
+        f"下载链接：{download_url}"
+    )
+
+
+# ====== 工具：更新某个 artifact ======
 
 @tool
-async def finalize_prompt(config: RunnableConfig) -> str:
-    """生成最终的项目 Prompt。当需求和架构都确认后调用，整合所有产出为一段可喂给 Codex/Claude Code 的单一长 Prompt。
+async def update_artifact(
+    artifact_type: str,
+    content: str,
+    config: RunnableConfig,
+) -> str:
+    """更新或修改某个已存在的 artifact（按需调用，例如用户说"需求第 3 条改一下"）。
 
-    调用前请确保已通过 save_artifact 保存了 requirements 和 architecture。
+    Args:
+        artifact_type: 要更新的 artifact 类型
+        content: 新的完整内容（覆盖式更新）
+    """
+    state = config["configurable"]["state"]
+
+    if artifact_type not in STAGE_ORDER:
+        return f"错误：artifact_type 必须是 {STAGE_ORDER} 之一，收到 '{artifact_type}'"
+
+    if not content or not content.strip():
+        return "错误：content 参数不能为空。"
+
+    artifacts = dict(state.artifacts or {})
+    artifacts[artifact_type] = content
+
+    label = ARTIFACT_LABELS.get(artifact_type, artifact_type)
+    logger.info("更新 artifact", artifact_type=artifact_type, length=len(content))
+
+    return f"已更新【{label}】（{len(content)} 字符）。用户可以查看最新版本。"
+
+
+# ====== 工具：生成最终 Prompt（用户主动触发） ======
+
+@tool
+async def generate_final_prompt(config: RunnableConfig) -> str:
+    """整合 requirements + architecture 为单一长 Prompt，存入 state.artifacts["final_prompt"]。
+
+    注意：这个工具是**用户主动触发**的——两种方式：
+    1. 用户在前端点击「生成最终 Prompt」按钮
+    2. 用户在对话里**显式说**「生成最终 Prompt」/「整合 Prompt」/「生成吧」，LLM 自主调用
+    LLM 不会在没有用户明确指令时主动调本工具。
+    调用前必须确认 requirements 和 architecture 都已生成。
     """
     state = config["configurable"]["state"]
     from src.core.llm_router import get_llm
@@ -121,20 +249,20 @@ async def finalize_prompt(config: RunnableConfig) -> str:
     architecture = artifacts.get("architecture", "")
 
     if not requirements and not architecture:
-        return "错误：还没有保存任何需求或架构产出，请先完成分析并调用 save_artifact。"
+        return "错误：还没有生成任何需求或架构，请先和用户讨论生成。"
 
-    # 用 LLM 把需求 + 架构整合成一段连贯的、可直接喂给代码生成 Agent 的单一长 Prompt
-    llm = get_llm("general")
+    if artifacts.get("final_prompt"):
+        return f"项目 Prompt 已经生成（{len(artifacts['final_prompt'])} 字符），如需更新请直接调用 update_artifact。"
 
-    integration_prompt = f"""你是一个 Prompt 工程专家。请把下面的需求分析和架构设计整合成**一段单一的、连贯的项目 Prompt**，
-这段 Prompt 将被直接喂给 Codex / Claude Code 等代码生成 Agent，用来生成整个可运行项目。
+    llm = await get_llm("general", user_id=state.user_id)
+    integration_prompt = f"""你是 Prompt 工程专家。请把下面的需求和架构整合为**一段连贯的项目 Prompt**，
+这段 Prompt 将被直接喂给 Codex / Claude Code 等代码生成 Agent 来生成整个可运行项目。
 
-## 整合要求
-1. 输出一段完整的 Markdown，**不要**用 JSON
+要求：
+1. 输出完整 Markdown
 2. 以"你是一个全栈开发专家，请根据以下规格开发一个完整项目"开头
 3. 包含：项目概述、技术栈、核心功能、数据模型、API 设计、目录结构、开发步骤、关键约束
-4. 语言要清晰、可执行，让代码 Agent 能照着做
-5. 保留原始需求和架构中的所有关键决策和细节，不要遗漏
+4. 语言清晰可执行，保留原始决策和细节
 
 ## 需求分析
 {requirements}
@@ -143,20 +271,23 @@ async def finalize_prompt(config: RunnableConfig) -> str:
 {architecture}
 
 请输出整合后的单一项目 Prompt。"""
-
     response = await llm.ainvoke(integration_prompt)
     final_prompt = response.content
 
-    # 写入 state.artifacts（finalize_node 会从这里读取并落盘）
     artifacts["final_prompt"] = final_prompt
-
-    logger.info("最终项目 Prompt 生成完成", length=len(final_prompt))
-    return f"项目 Prompt 已生成（{len(final_prompt)} 字符），即将完成并保存。"
+    logger.info("生成最终 Prompt", project_id=state.project_id, length=len(final_prompt))
+    return f"项目 Prompt 已生成（{len(final_prompt)} 字符），现在可以调 export_markdown 导出。"
 
 
 # ====== 工具集合 ======
 
-ALL_TOOLS = [save_artifact, search_knowledge, ask_user, finalize_prompt]
+ALL_TOOLS = [
+    search_knowledge,
+    ask_user,
+    export_markdown,
+    update_artifact,
+    generate_final_prompt,
+]
 
 
 def get_tools() -> list:

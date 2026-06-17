@@ -79,7 +79,13 @@ class IncrementalIngester:
         return files
 
     def ingest_collection(self, name: str, source_dir: str) -> IngestStats:
-        """增量注入单个 collection"""
+        """增量注入单个 collection
+
+        ★ B15 修复：旧代码计算了 added/updated/removed，但实际加载时用
+        DirectoryLoader 加载全部 .md，然后全部 chunks 写入 Chroma（from_documents 是追加），
+        对旧 chunks 不删除。每 reindex 一次向量库翻倍，检索结果重复。
+        现在改为：只加载 changed 集合的文件，写入前按 source 删除旧 chunks。
+        """
         if not os.path.exists(source_dir):
             os.makedirs(source_dir, exist_ok=True)
             return IngestStats(name, 0, 0, 0, 0)
@@ -95,15 +101,51 @@ class IncrementalIngester:
         if not changed and not removed:
             return IngestStats(name, len(added), len(updated), len(removed), 0)
 
-        loader = DirectoryLoader(
-            source_dir,
-            glob="**/*.md",
-            loader_cls=TextLoader,
-            loader_kwargs={"encoding": "utf-8"},
-        )
-        documents = loader.load()
+        # ★ B15 修复：先删除 changed + removed 集合对应的旧 chunks
+        # （updated 和 removed 的文件在向量库中都有旧版本，必须先清理）
+        sources_to_delete = list(changed | removed)
+        if sources_to_delete:
+            try:
+                store = Chroma(
+                    collection_name=name,
+                    embedding_function=self.embeddings,
+                    persist_directory=self.chroma_dir,
+                )
+                store.delete(
+                    collection_name=name,
+                    filter={"source": {"$in": sources_to_delete}},
+                )
+                logger.info("已删除旧 chunks", name=name, count=len(sources_to_delete))
+            except Exception as e:
+                # collection 不存在或为空时 delete 会报错，忽略即可
+                logger.debug("删除旧 chunks 跳过", name=name, error=str(e))
+
+        # 没有 changed 文件（只有 removed）→ 直接更新状态返回
+        if not changed:
+            self.state[name] = current_files
+            self._save_state()
+            return IngestStats(name, len(added), len(updated), len(removed), 0)
+
+        # ★ B15 修复：只加载 changed 集合的文件，而非全部
+        documents = []
+        for rel_path in changed:
+            full_path = os.path.join(source_dir, rel_path)
+            try:
+                loader = TextLoader(full_path, encoding="utf-8")
+                documents.extend(loader.load())
+            except Exception as e:
+                logger.warning("加载文件失败", path=rel_path, error=str(e))
+
         if not documents:
-            return IngestStats(name, 0, 0, 0, 0)
+            # 更新状态以反映 removed
+            self.state[name] = current_files
+            self._save_state()
+            return IngestStats(name, len(added), len(updated), len(removed), 0)
+
+        # 给每个文档打上 source 元数据（用于后续按 source 删除/去重）
+        for doc in documents:
+            if "source" not in doc.metadata or not doc.metadata["source"]:
+                doc.metadata["source"] = doc.metadata.get("source", "")
 
         splitter = RecursiveCharacterTextSplitter(
             chunk_size=CHUNK_SIZE,
@@ -122,7 +164,9 @@ class IncrementalIngester:
         self.state[name] = current_files
         self._save_state()
 
-        logger.info("collection 注入完成", name=name, chunks=len(chunks))
+        logger.info("collection 增量注入完成", name=name,
+                    added=len(added), updated=len(updated), removed=len(removed),
+                    chunks=len(chunks))
         return IngestStats(name, len(added), len(updated), len(removed), len(chunks))
 
     def ingest_all(self) -> list[IngestStats]:

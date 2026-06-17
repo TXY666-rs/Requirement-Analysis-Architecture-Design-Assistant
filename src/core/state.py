@@ -1,7 +1,6 @@
 """强类型 State — LangGraph 共享工作内存（对话式架构）
 
 v3 重构：从「结构化流水线」改为「对话式 ReAct Agent」。
-- 删除 RequirementsSpec / ArchitectureDoc 强类型模型（不再强制 JSON）
 - 用统一的 artifacts 字典存放阶段性产出（需求/架构/最终Prompt，均为 Markdown）
 - confirmed_phases 记录用户已确认的阶段，用于混合式中断逻辑
 """
@@ -23,8 +22,6 @@ class AgentState(BaseModel):
     # 对话历史（同时存储 HumanMessage/AIMessage/ToolMessage 的 dict 形式）
     messages: list[dict] = Field(default_factory=list)
     chat_history: list[dict] = Field(default_factory=list)
-
-    # === 阶段性产出（v3 核心变化）===
     # artifacts: type -> Markdown 文本
     #   - "requirements":  需求分析结论
     #   - "architecture":  架构设计方案
@@ -50,6 +47,12 @@ class AgentState(BaseModel):
 
     # Agent 执行轨迹
     agent_trace: list[dict] = Field(default_factory=list)
+
+    # 旧轮次压缩摘要（上下文压缩后保留的关键信息）
+    compressed_summary: Optional[str] = None
+
+    # 最近一次上下文指标快照
+    context_metrics: Optional[dict] = None
 
     # 最终输出
     final_output: Optional[str] = None
